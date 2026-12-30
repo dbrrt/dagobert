@@ -1,4 +1,5 @@
 /bin/
+/specs/
 /zig-out/
 /zig-pkg/
 .zig-cache/
