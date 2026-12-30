@@ -41,7 +41,12 @@ fn writeLine(w: *Io.Writer, now: Io.Timestamp, level: Level, message: []const u8
     inline for (@typeInfo(@TypeOf(fields)).@"struct".fields) |field| {
         try w.writeAll(" " ++ field.name ++ "=");
         const value = @field(fields, field.name);
-        if (field.type == Io.Duration) try w.print("{f}", .{value}) else try writeString(w, value);
+        if (field.type == Io.Duration)
+            try w.print("{f}", .{value})
+        else if (@typeInfo(field.type) == .int or @typeInfo(field.type) == .comptime_int)
+            try w.print("{d}", .{value})
+        else
+            try writeString(w, value);
     }
     try w.writeByte('\n');
     try w.flush();

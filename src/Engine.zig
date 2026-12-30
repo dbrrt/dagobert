@@ -4,6 +4,7 @@ const std = @import("std");
 const dag = @import("dag.zig");
 const Executor = @import("Executor.zig");
 const Logger = @import("Logger.zig");
+const Scheduler = @import("Scheduler.zig");
 const workflow = @import("workflow.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -16,56 +17,20 @@ executors: std.StaticStringMap(Executor),
 concurrency: usize,
 logger: *Logger,
 
-pub const Status = enum {
-    succeeded,
-    failed,
-    /// Never started: a dependency did not succeed, or the run was canceled.
-    skipped,
+pub const Status = Scheduler.Status;
+pub const Result = Scheduler.Result;
+pub const Report = Scheduler.Report;
+
+pub const RunOptions = struct {
+    /// Previously succeeded results to seed before running remaining nodes.
+    resume_from: []const Result = &.{},
 };
 
-/// The outcome of one node. All strings are valid UTF-8.
-pub const Result = struct {
-    node: []const u8,
-    status: Status,
-    output: []const u8 = "",
-    @"error": []const u8 = "",
-
-    /// Omits empty output and error.
-    pub fn jsonStringify(r: Result, jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("node");
-        try jw.write(r.node);
-        try jw.objectField("status");
-        try jw.write(r.status);
-        if (r.output.len > 0) {
-            try jw.objectField("output");
-            try jw.write(r.output);
-        }
-        if (r.@"error".len > 0) {
-            try jw.objectField("error");
-            try jw.write(r.@"error");
-        }
-        try jw.endObject();
-    }
-};
-
-pub const Report = struct {
-    /// In topological order.
-    results: []const Result,
-    failed: usize = 0,
-    skipped: usize = 0,
-    canceled: bool = false,
-
-    pub fn succeeded(r: Report) bool {
-        return r.failed + r.skipped == 0;
-    }
-};
-
-pub const Error = error{ InvalidWorkflow, OutOfMemory };
+pub const Error = error{ InvalidWorkflow, InvalidCheckpoint, OutOfMemory };
 
 /// Checks the graph and every node's configuration without running anything.
 /// On `error.InvalidWorkflow`, `diag` explains the problem.
-pub fn validate(e: Engine, arena: Allocator, wf: workflow.Workflow, diag: *[]const u8) Error!dag.Graph {
+pub fn validate(e: Engine, arena: Allocator, wf: workflow.Workflow, diag: *[]const u8) error{ InvalidWorkflow, OutOfMemory }!dag.Graph {
     const vertices = try arena.alloc(dag.Node, wf.nodes.len);
     for (wf.nodes, vertices) |node, *vertex| vertex.* = .{ .id = node.id, .depends_on = node.depends_on };
     const graph = dag.Graph.init(arena, vertices, diag) catch |err| switch (err) {
@@ -85,132 +50,175 @@ pub fn validate(e: Engine, arena: Allocator, wf: workflow.Workflow, diag: *[]con
     return graph;
 }
 
-const Completion = struct { index: usize, result: Result };
+const NodeCompletion = struct {
+    index: usize,
+    outcome: Executor.Outcome,
+    task_arena: std.heap.ArenaAllocator,
+};
 
 /// Runs `wf`. A failure skips everything downstream of the failed node while
 /// independent branches continue. Canceling the calling task cancels the
 /// running nodes and skips the rest; the report is still returned.
-///
-/// `arena` holds the report and must be thread-safe, as ArenaAllocator is.
-pub fn run(e: Engine, arena: Allocator, io: Io, wf: workflow.Workflow, diag: *[]const u8) Error!Report {
+pub fn run(
+    e: Engine,
+    arena: Allocator,
+    io: Io,
+    wf: workflow.Workflow,
+    diag: *[]const u8,
+) error{ InvalidWorkflow, OutOfMemory }!Report {
+    return e.runOptions(arena, io, wf, .{}, diag) catch |err| switch (err) {
+        error.InvalidCheckpoint => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// Runs `wf` with optional checkpoint resumption.
+pub fn runOptions(
+    e: Engine,
+    arena: Allocator,
+    io: Io,
+    wf: workflow.Workflow,
+    options: RunOptions,
+    diag: *[]const u8,
+) Error!Report {
     std.debug.assert(e.concurrency > 0);
     const graph = try e.validate(arena, wf, diag);
 
-    // All of this is owned by the calling task; node tasks only send on `done`,
-    // which has room for every node so that they never block.
-    const results = try arena.alloc(?Result, wf.nodes.len);
-    @memset(results, null);
-    const waiting = try arena.alloc(usize, wf.nodes.len);
-    var ready: std.ArrayList(usize) = try .initCapacity(arena, wf.nodes.len);
-    for (graph.dependencies, waiting, 0..) |deps, *count, i| {
-        count.* = deps.len;
-        if (deps.len == 0) ready.appendAssumeCapacity(i);
+    // Scheduling state and `arena` belong solely to this task. Each node task
+    // allocates in its own `task_arena`, which is copied into `arena` and freed
+    // here upon completion.
+    var scheduler = try Scheduler.init(arena, wf, graph, e.concurrency);
+    if (options.resume_from.len > 0) {
+        try scheduler.resumeFrom(arena, options.resume_from, diag);
     }
-    var next_ready: usize = 0;
-    var running: usize = 0;
-    var canceled = false;
 
-    var done: Io.Queue(Completion) = .init(try arena.alloc(Completion, wf.nodes.len));
+    var done: Io.Queue(NodeCompletion) = .init(try arena.alloc(NodeCompletion, wf.nodes.len));
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
 
     while (true) {
-        while (!canceled and running < e.concurrency and next_ready < ready.items.len) {
-            const index = ready.items[next_ready];
-            const inputs = try arena.alloc(Executor.Input, graph.dependencies[index].len);
-            for (graph.dependencies[index], inputs) |dep, *input| {
-                input.* = .{ .node = wf.nodes[dep].id, .output = results[dep].?.output };
-            }
-            std.mem.sort(Executor.Input, inputs, {}, inputLessThan);
-            next_ready += 1;
-            if (tasks.concurrent(io, runNode, .{ e, arena, io, &done, index, wf.nodes[index], inputs })) {
-                running += 1;
-            } else |err| switch (err) {
-                error.ConcurrencyUnavailable => results[index] = .{
-                    .node = wf.nodes[index].id,
-                    .status = .failed,
-                    .@"error" = "cannot start another task",
+        while (try scheduler.next(arena)) |job| {
+            if (tasks.concurrent(io, runNode, .{ e, io, &done, job })) |_| {} else |err| switch (err) {
+                error.ConcurrencyUnavailable => {
+                    _ = try scheduler.complete(arena, job.index, .{
+                        .failure = "cannot start another task",
+                    });
                 },
             }
         }
-        if (running == 0) break;
+        if (scheduler.running == 0) break;
 
-        const completion = (if (canceled) done.getOneUncancelable(io) else done.getOne(io)) catch |err| switch (err) {
+        var completion = (if (scheduler.canceled) done.getOneUncancelable(io) else done.getOne(io)) catch |err| switch (err) {
             error.Closed => unreachable,
             error.Canceled => {
-                canceled = true;
+                scheduler.cancel();
                 tasks.cancel(io);
                 continue;
             },
         };
-        running -= 1;
-        results[completion.index] = completion.result;
-        if (completion.result.status != .succeeded) continue;
-        for (graph.dependents[completion.index]) |i| {
-            waiting[i] -= 1;
-            if (waiting[i] == 0) ready.appendAssumeCapacity(i);
-        }
+        defer completion.task_arena.deinit();
+
+        const owned = try cloneOutcome(arena, completion.outcome);
+        _ = try scheduler.complete(arena, completion.index, owned);
     }
 
-    const ordered = try arena.alloc(Result, wf.nodes.len);
-    var report: Report = .{ .results = ordered, .canceled = canceled };
-    for (graph.order, ordered) |index, *out| {
-        out.* = results[index] orelse .{ .node = wf.nodes[index].id, .status = .skipped };
-        switch (out.status) {
-            .succeeded => {},
-            .failed => report.failed += 1,
-            .skipped => report.skipped += 1,
-        }
-    }
-    return report;
+    return scheduler.finish(arena);
 }
 
-fn inputLessThan(_: void, a: Executor.Input, b: Executor.Input) bool {
-    return std.mem.lessThan(u8, a.node, b.node);
+fn cloneOutcome(arena: Allocator, raw: Executor.Outcome) Allocator.Error!Executor.Outcome {
+    return .{
+        .output = if (raw.output.len > 0) try arena.dupe(u8, raw.output) else "",
+        .failure = if (raw.failure) |msg| try arena.dupe(u8, msg) else null,
+        .usage = .{
+            .model = if (raw.usage.model.len > 0) try arena.dupe(u8, raw.usage.model) else "",
+            .input_tokens = raw.usage.input_tokens,
+            .output_tokens = raw.usage.output_tokens,
+        },
+    };
 }
 
 fn runNode(
     e: Engine,
-    arena: Allocator,
     io: Io,
-    done: *Io.Queue(Completion),
-    index: usize,
-    node: workflow.Node,
-    inputs: []const Executor.Input,
+    done: *Io.Queue(NodeCompletion),
+    job: Scheduler.Job,
 ) void {
-    const result = e.execute(arena, io, node, inputs);
-    done.putOneUncancelable(io, .{ .index = index, .result = result }) catch unreachable; // Never closed.
+    var task_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    const outcome = e.execute(task_arena.allocator(), io, job.node, job.inputs);
+    done.putOneUncancelable(io, .{
+        .index = job.index,
+        .outcome = outcome,
+        .task_arena = task_arena,
+    }) catch unreachable; // Never closed.
 }
 
-fn execute(e: Engine, arena: Allocator, io: Io, node: workflow.Node, inputs: []const Executor.Input) Result {
+fn execute(e: Engine, arena: Allocator, io: Io, node: workflow.Node, inputs: []const Executor.Input) Executor.Outcome {
     e.logger.log(io, .INFO, "node started", .{ .node = node.id, .type = node.type });
     const start: Io.Timestamp = .now(io, .awake);
     const executor = e.executors.get(node.type).?; // Checked by validate.
 
-    const outcome: Executor.Outcome = outcome: {
-        const raw = executor.execute(arena, io, .{
-            .node_id = node.id,
-            .with = node.with,
-            .inputs = inputs,
-        }) catch |err| break :outcome failureFrom(err);
-        break :outcome .{
-            .output = toUtf8(arena, raw.output) catch |err| break :outcome failureFrom(err),
-            .failure = if (raw.failure) |text| toUtf8(arena, text) catch |err| break :outcome failureFrom(err) else null,
-        };
-    };
+    const outcome: Executor.Outcome = executor.execute(arena, io, .{
+        .node_id = node.id,
+        .with = node.with,
+        .inputs = inputs,
+    }) catch |err| failureFrom(err);
 
     const duration = start.untilNow(io, .awake);
     if (outcome.failure) |message| {
-        e.logger.log(io, .ERROR, "node failed", .{
+        logOutcome(e.logger, io, .ERROR, "node failed", node, duration, outcome.usage, message);
+        return outcome;
+    }
+    logOutcome(e.logger, io, .INFO, "node succeeded", node, duration, outcome.usage, null);
+    return outcome;
+}
+
+fn logOutcome(
+    logger: *Logger,
+    io: Io,
+    level: Logger.Level,
+    msg: []const u8,
+    node: workflow.Node,
+    duration: Io.Duration,
+    usage: Executor.Usage,
+    err_msg: ?[]const u8,
+) void {
+    if (err_msg) |message| {
+        if (!usage.isEmpty()) {
+            logger.log(io, level, msg, .{
+                .node = node.id,
+                .type = node.type,
+                .duration = duration,
+                .model = usage.model,
+                .input_tokens = usage.input_tokens orelse 0,
+                .output_tokens = usage.output_tokens orelse 0,
+                .@"error" = message,
+            });
+        } else {
+            logger.log(io, level, msg, .{
+                .node = node.id,
+                .type = node.type,
+                .duration = duration,
+                .@"error" = message,
+            });
+        }
+        return;
+    }
+    if (!usage.isEmpty()) {
+        logger.log(io, level, msg, .{
             .node = node.id,
             .type = node.type,
             .duration = duration,
-            .@"error" = message,
+            .model = usage.model,
+            .input_tokens = usage.input_tokens orelse 0,
+            .output_tokens = usage.output_tokens orelse 0,
         });
-        return .{ .node = node.id, .status = .failed, .output = outcome.output, .@"error" = message };
+    } else {
+        logger.log(io, level, msg, .{
+            .node = node.id,
+            .type = node.type,
+            .duration = duration,
+        });
     }
-    e.logger.log(io, .INFO, "node succeeded", .{ .node = node.id, .type = node.type, .duration = duration });
-    return .{ .node = node.id, .status = .succeeded, .output = outcome.output };
 }
 
 fn failureFrom(err: Executor.ExecuteError) Executor.Outcome {
@@ -218,12 +226,6 @@ fn failureFrom(err: Executor.ExecuteError) Executor.Outcome {
         error.Canceled => "canceled",
         error.OutOfMemory => "out of memory",
     } };
-}
-
-/// Outputs end up in JSON, which cannot carry arbitrary bytes.
-fn toUtf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
 const testing = std.testing;
@@ -267,14 +269,17 @@ fn expectStatus(report: Report, id: []const u8, want: Status) !void {
     return error.NodeMissing;
 }
 
-test "passes outputs downstream" {
+test "passes outputs downstream and safely allocates concurrently" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const Nothing = struct {};
     var context: Nothing = .{};
-    var engine = testEngine(2, Fake(Nothing, struct {
+    var engine = testEngine(4, Fake(Nothing, struct {
         fn f(_: *Nothing, a: Allocator, _: Io, r: Executor.Request) Executor.ExecuteError!Executor.Outcome {
-            if (!std.mem.eql(u8, r.node_id, "d")) return .{ .output = r.node_id };
+            // Allocate in every parallel branch to verify thread-safety under TSan.
+            if (!std.mem.eql(u8, r.node_id, "d")) {
+                return .{ .output = try std.fmt.allocPrint(a, "{s}", .{r.node_id}) };
+            }
             return .{ .output = try std.fmt.allocPrint(a, "{s}={s} {s}={s}\xff", .{
                 r.inputs[0].node, r.inputs[0].output, r.inputs[1].node, r.inputs[1].output,
             }) };
@@ -393,4 +398,48 @@ test "rejects an invalid workflow before executing anything" {
         try testing.expectEqualStrings(case.want, diag);
     }
     try testing.expect(!executed.load(.seq_cst));
+}
+
+test "logs usage and resumes from checkpoint without re-running succeeded nodes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var calls: std.atomic.Value(u32) = .init(0);
+    var log_buf: [1024]u8 = undefined;
+    var log_writer: Io.Writer = .fixed(&log_buf);
+    var logger: Logger = .{ .writer = &log_writer };
+
+    var executors = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{.{
+            "fake",
+            Fake(std.atomic.Value(u32), struct {
+                fn f(count: *std.atomic.Value(u32), alloc: Allocator, _: Io, r: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+                    _ = count.fetchAdd(1, .seq_cst);
+                    return .{
+                        .output = try std.fmt.allocPrint(alloc, "done:{s}:{s}", .{ r.node_id, r.inputs[0].output }),
+                        .usage = .{ .model = "claude-sonnet", .input_tokens = 12, .output_tokens = 34 },
+                    };
+                }
+            }.f).executor(&calls),
+        }},
+        testing.allocator,
+    );
+    defer executors.deinit(testing.allocator);
+
+    const engine: Engine = .{ .executors = executors, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+    const report = try engine.runOptions(a, testing.io, .{
+        .name = "resumed",
+        .nodes = &.{ fakeNode("first", &.{}), fakeNode("second", &.{"first"}) },
+    }, .{
+        .resume_from = &.{.{ .node = "first", .status = .succeeded, .output = "cached" }},
+    }, &diag);
+
+    try testing.expect(report.succeeded());
+    try testing.expectEqual(1, calls.load(.seq_cst));
+    try testing.expectEqualStrings("done:second:cached", report.results[1].output);
+    try testing.expectEqual(12, report.total_input_tokens);
+    try testing.expectEqual(34, report.total_output_tokens);
+    try testing.expect(std.mem.indexOf(u8, log_writer.buffered(), "model=claude-sonnet input_tokens=12 output_tokens=34") != null);
 }

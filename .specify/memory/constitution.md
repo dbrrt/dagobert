@@ -1,10 +1,3 @@
-<!--
-Sync Impact Report (remove before committing)
-- Version change: 0.1.0 → 0.2.0 (draft)
-- Changed: the language is Zig instead of Go (Technical Constraints); paths and tool names in
-  principles II and IV follow. No principle changed in substance.
-- TODO: RATIFICATION_DATE, to be set when the maintainer accepts this draft (then bump to 1.0.0)
--->
 # Dagobert Constitution
 
 ## Core Principles
@@ -58,4 +51,4 @@ for removing or redefining a principle, MINOR for adding or materially expanding
 clarifications. Every plan MUST pass its Constitution Check, and any violation MUST be justified in
 the plan's Complexity Tracking table.
 
-**Version**: 0.2.0 | **Ratified**: TODO(RATIFICATION_DATE): pending maintainer review | **Last Amended**: 2026-12-22
+**Version**: 1.0.0 | **Ratified**: 2026-12-30 | **Last Amended**: 2026-12-30

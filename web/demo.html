@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dagobert WASM &amp; Worker Studio</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --panel: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --ok: #3fb950;
+        --err: #f85149;
+        --warn: #d29922;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.45;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      header h1 {
+        margin: 0;
+        font-size: 1.05rem;
+        font-weight: 600;
+      }
+      .status-pill {
+        font-size: 0.8rem;
+        padding: 3px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .status-pill.ready {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(340px, 1fr) minmax(360px, 1.15fr);
+        gap: 16px;
+        padding: 16px 20px;
+      }
+      @media (max-width: 900px) {
+        main {
+          grid-template-columns: 1fr;
+        }
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .card h2 {
+        margin: 0;
+        font-size: 0.9rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      button,
+      select,
+      input {
+        background: #21262d;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 11px;
+        font-size: 0.85rem;
+      }
+      button {
+        cursor: pointer;
+      }
+      button.primary {
+        background: #1f6feb;
+        border-color: #388bfd;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      textarea {
+        width: 100%;
+        min-height: 360px;
+        resize: vertical;
+        background: #090d13;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.83rem;
+      }
+      .nodes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .node-badge {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 0.8rem;
+        background: #0d1117;
+      }
+      .node-badge .tag {
+        font-size: 0.72rem;
+        margin-left: 6px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: #21262d;
+        color: var(--accent);
+      }
+      .node-badge.succeeded {
+        border-color: var(--ok);
+      }
+      .node-badge.failed {
+        border-color: var(--err);
+      }
+      pre {
+        margin: 0;
+        padding: 10px;
+        background: #090d13;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        overflow: auto;
+        max-height: 260px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Dagobert — Standalone Browser WASM &amp; Low-Latency Worker Runtime</h1>
+      <span id="wasmStatus" class="status-pill">Loading dagobert.wasm…</span>
+    </header>
+    <main>
+      <section class="card">
+        <h2>Workflow YAML</h2>
+        <div class="toolbar">
+          <select id="presetSelect" aria-label="Preset workflow">
+            <option value="portable">Preset: Zero-Hop Portable WASM</option>
+            <option value="hybrid">Preset: Hybrid WASM + Streaming Web Worker</option>
+            <option value="remote">Preset: Remote Native WebSocket Worker</option>
+          </select>
+          <button id="validateBtn" type="button">Validate</button>
+          <button id="runBtn" class="primary" type="button">Run DAG</button>
+          <button id="resumeBtn" type="button" disabled>Resume Checkpoint</button>
+          <button id="cancelBtn" type="button" disabled>Cancel</button>
+        </div>
+        <textarea id="yamlInput" spellcheck="false"></textarea>
+        <div class="toolbar">
+          <input
+            id="wsUrl"
+            type="text"
+            value="ws://127.0.0.1:7070"
+            style="flex: 1; min-width: 180px"
+            aria-label="Remote worker WebSocket URL"
+          />
+          <button id="connectWsBtn" type="button">Connect Native Worker</button>
+        </div>
+        <div id="capsInfo" style="font-size: 0.8rem; color: var(--muted)"></div>
+      </section>
+
+      <section class="card">
+        <h2>Topological Plan &amp; Live Node State</h2>
+        <div id="dagPlan" class="nodes"></div>
+        <h2>Live Event &amp; Streaming Output</h2>
+        <pre id="streamLog"></pre>
+        <h2>Report JSON</h2>
+        <pre id="reportBox">Ready.</pre>
+      </section>
+    </main>
+
+    <script type="module">
+      import { Dagobert, WorkerPool } from "./dagobert.js";
+      import { serveWorkerPort } from "./web-worker.js";
+
+      const PRESETS = {
+        portable: `name: portable-wasm-pipeline
+nodes:
+  - id: profile
+    type: template
+    with:
+      template: '{"project":"{{vars.project}}","mode":"{{vars.mode}}"}'
+      vars:
+        project: Dagobert
+        mode: zero-hop-wasm
+  - id: stats
+    type: template
+    with:
+      template: '{"hops":0,"deterministic":true}'
+  - id: merged
+    type: json
+    depends_on: [profile, stats]
+    with:
+      merge: true
+  - id: checked
+    type: guard
+    depends_on: [merged]
+    with:
+      format: json_object
+      contains: '"zero-hop-wasm"'
+  - id: title
+    type: json
+    depends_on: [checked]
+    with:
+      from: checked
+      pointer: /project
+  - id: summary
+    type: template
+    depends_on: [title, checked]
+    with:
+      template: "{{title}} validated: {{checked}}"`,
+
+        hybrid: `name: hybrid-browser-worker
+nodes:
+  - id: prompt
+    type: template
+    with:
+      template: "Explain {{vars.topic}} in one crisp sentence."
+      vars:
+        topic: sans-IO Zig WASM DAG orchestration
+  - id: draft
+    type: mock_llm
+    depends_on: [prompt]
+    with:
+      model: browser-worker-sim
+  - id: verify
+    type: guard
+    depends_on: [draft]
+    with:
+      not_empty: true
+      contains: "WASM"`,
+
+        remote: `name: remote-native-worker
+nodes:
+  - id: prepare
+    type: template
+    with:
+      template: "https://example.com"
+  - id: fetch
+    type: http
+    depends_on: [prepare]
+    with:
+      url: "{{prepare}}"
+      method: GET
+  - id: check
+    type: guard
+    depends_on: [fetch]
+    with:
+      not_empty: true`,
+      };
+
+      const wasmStatus = document.getElementById("wasmStatus");
+      const presetSelect = document.getElementById("presetSelect");
+      const yamlInput = document.getElementById("yamlInput");
+      const validateBtn = document.getElementById("validateBtn");
+      const runBtn = document.getElementById("runBtn");
+      const resumeBtn = document.getElementById("resumeBtn");
+      const cancelBtn = document.getElementById("cancelBtn");
+      const connectWsBtn = document.getElementById("connectWsBtn");
+      const wsUrl = document.getElementById("wsUrl");
+      const capsInfo = document.getElementById("capsInfo");
+      const dagPlan = document.getElementById("dagPlan");
+      const streamLog = document.getElementById("streamLog");
+      const reportBox = document.getElementById("reportBox");
+
+      yamlInput.value = PRESETS.portable;
+
+      const pool = new WorkerPool();
+      const channel = new MessageChannel();
+      serveWorkerPort(channel.port1, {
+        concurrency: 4,
+        handlers: {
+          mock_llm: async (req, { signal, emitChunk }) => {
+            const prompt = req.inputs[0]?.output ?? "";
+            const tokens = [
+              "Zig ",
+              "compiles ",
+              "the ",
+              "deterministic ",
+              "scheduler ",
+              "to ",
+              "WASM ",
+              `for: "${prompt}"`,
+            ];
+            let out = "";
+            for (const tok of tokens) {
+              if (signal.aborted) throw new Error("canceled");
+              await new Promise((r) => setTimeout(r, 70));
+              out += tok;
+              emitChunk(tok);
+            }
+            return {
+              output: out,
+              usage: { model: String(req.with.model ?? "sim"), input_tokens: 12, output_tokens: tokens.length },
+            };
+          },
+        },
+      });
+      await pool.attachPort(channel.port2);
+
+      let runtime = null;
+      let activeAbort = null;
+      let lastCheckpoint = null;
+
+      function updateCaps() {
+        capsInfo.textContent = `Local in-WASM: template, json, guard | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
+      }
+      updateCaps();
+
+      function renderPlan(summary, statuses = {}) {
+        dagPlan.textContent = "";
+        for (const id of summary.order) {
+          const node = summary.nodes.find((n) => n.id === id);
+          const div = document.createElement("div");
+          const st = statuses[id] ?? "";
+          div.className = `node-badge ${st}`;
+          div.textContent = `${node.id} (${node.type})`;
+          const tag = document.createElement("span");
+          tag.className = "tag";
+          tag.textContent = node.execution;
+          div.appendChild(tag);
+          dagPlan.appendChild(div);
+        }
+      }
+
+      function appendLog(line) {
+        streamLog.textContent += line + "\n";
+        streamLog.scrollTop = streamLog.scrollHeight;
+      }
+
+      try {
+        runtime = await Dagobert.load("../bin/dagobert.wasm");
+        wasmStatus.textContent = "dagobert.wasm ABI v1 ready";
+        wasmStatus.classList.add("ready");
+        renderPlan(runtime.validate(yamlInput.value));
+      } catch (err) {
+        wasmStatus.textContent = `Failed to load ../bin/dagobert.wasm (${err.message})`;
+      }
+
+      presetSelect.addEventListener("change", () => {
+        yamlInput.value = PRESETS[presetSelect.value];
+        if (runtime) {
+          try {
+            renderPlan(runtime.validate(yamlInput.value));
+          } catch {}
+        }
+      });
+
+      validateBtn.addEventListener("click", () => {
+        if (!runtime) return;
+        try {
+          const summary = runtime.validate(yamlInput.value, { capabilities: pool.capabilities() });
+          renderPlan(summary);
+          reportBox.textContent = JSON.stringify(summary, null, 2);
+        } catch (err) {
+          reportBox.textContent = `Validation error: ${err.message}`;
+        }
+      });
+
+      connectWsBtn.addEventListener("click", async () => {
+        try {
+          await pool.connectWebSocket(wsUrl.value.trim());
+          updateCaps();
+          appendLog(`[ws] Connected to ${wsUrl.value.trim()}`);
+        } catch (err) {
+          appendLog(`[ws] Error: ${err.message}`);
+        }
+      });
+
+      async function executeRun(resumeFrom = null) {
+        if (!runtime) return;
+        streamLog.textContent = "";
+        const statuses = {};
+        let summary;
+        try {
+          summary = runtime.validate(yamlInput.value, { capabilities: pool.capabilities() });
+          renderPlan(summary, statuses);
+        } catch (err) {
+          reportBox.textContent = `Validation error: ${err.message}`;
+          return;
+        }
+
+        activeAbort = new AbortController();
+        runBtn.disabled = true;
+        cancelBtn.disabled = false;
+        const t0 = performance.now();
+
+        try {
+          const report = await runtime.run(yamlInput.value, {
+            pool,
+            resumeFrom,
+            signal: activeAbort.signal,
+            onCheckpoint: (cp) => {
+              lastCheckpoint = cp;
+              resumeBtn.disabled = cp.length === 0;
+            },
+            onEvent: (ev) => {
+              if (ev.type === "node_started") {
+                appendLog(`[start] ${ev.node} (${ev.nodeType}) -> worker`);
+              } else if (ev.type === "node_chunk") {
+                streamLog.textContent += ev.delta;
+              } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
+                statuses[ev.node] = ev.result.status;
+                renderPlan(summary, statuses);
+                appendLog(`\n[${ev.result.status}] ${ev.node} (${ev.execution})`);
+              }
+            },
+          });
+          const elapsed = (performance.now() - t0).toFixed(2);
+          appendLog(`Done in ${elapsed} ms`);
+          reportBox.textContent = JSON.stringify(report, null, 2);
+        } catch (err) {
+          reportBox.textContent = `Execution error: ${err.message}`;
+        } finally {
+          runBtn.disabled = false;
+          cancelBtn.disabled = true;
+          activeAbort = null;
+        }
+      }
+
+      runBtn.addEventListener("click", () => executeRun(null));
+      resumeBtn.addEventListener("click", () => executeRun(lastCheckpoint));
+      cancelBtn.addEventListener("click", () => activeAbort?.abort());
+    </script>
+  </body>
+</html>

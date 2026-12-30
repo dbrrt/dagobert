@@ -1,0 +1,47 @@
+# Runs identically in the native CLI (`dagobert run`) and zero-hop inside
+# `dagobert.wasm` in the browser with no external workers or network calls.
+name: portable-pipeline
+nodes:
+  - id: profile
+    type: template
+    with:
+      template: '{"project":"{{vars.project}}","runtime":"{{vars.runtime}}"}'
+      vars:
+        project: Dagobert
+        runtime: wasm32
+
+  - id: metrics
+    type: template
+    with:
+      template: '{"latency_ms":{{vars.latency}},"zero_imports":{{vars.standalone}}}'
+      vars:
+        latency: 1
+        standalone: true
+
+  - id: merged
+    type: json
+    depends_on: [profile, metrics]
+    with:
+      merge: true
+
+  - id: checked
+    type: guard
+    depends_on: [merged]
+    with:
+      not_empty: true
+      format: json_object
+      contains: '"wasm32"'
+      forbid: ["api_key", "secret"]
+
+  - id: project_name
+    type: json
+    depends_on: [checked]
+    with:
+      from: checked
+      pointer: /project
+
+  - id: summary
+    type: template
+    depends_on: [project_name, checked]
+    with:
+      template: "{{project_name}} verified payload: {{checked}}"
