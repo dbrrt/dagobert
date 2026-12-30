@@ -1,0 +1,25 @@
+# fetch fans out to two parallel nodes, which join in report.
+name: diamond
+nodes:
+  - id: fetch
+    type: shell
+    with:
+      command: echo "raw data"
+
+  - id: count
+    type: shell
+    depends_on: [fetch]
+    with:
+      command: wc -c
+
+  - id: shout
+    type: shell
+    depends_on: [fetch]
+    with:
+      command: tr '[:lower:]' '[:upper:]'
+
+  - id: report
+    type: shell
+    depends_on: [count, shout]
+    with:
+      command: cat

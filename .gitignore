@@ -1,0 +1,6 @@
+/bin/
+/zig-out/
+/zig-pkg/
+.zig-cache/
+.env
+.claude/settings.local.json

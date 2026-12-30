@@ -1,0 +1,13 @@
+.{
+    .name = .dagobert,
+    .version = "0.1.0",
+    .fingerprint = 0x87837115fd9d48d2, // Identifies the package; never change it.
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .libyaml = .{
+            .url = "https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz",
+            .hash = "N-V-__8AANfgMABq4IKkqf7UwpgNZ6T6K75sPR8ZuzHZGlQB",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "examples", "README.md" },
+}
