@@ -1,34 +1,108 @@
-# Dagobert
+<h1 align="center">Dagobert</h1>
 
-Standalone LLM & DAG workflow orchestrator in Zig 0.16 for single-binary native execution and zero-dependency WebAssembly (`dagobert.wasm`).
+<p align="center">
+<b>Declarative LLM and DAG workflow runner for native binaries and WebAssembly, written in Zig.</b>
+</p>
 
-## Highlights
+<p align="center">
+  <a href="https://ziglang.org/download/"><img alt="Zig 0.16.0" src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" /></a>
+  <a href="https://github.com/dbrrt/dagobert/actions/workflows/ci.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/dbrrt/dagobert/ci.yml?branch=main&label=tests" /></a>
+</p>
 
-- **Validate upfront**: Strictly checks `budget`, typed `inputs`, `outputs`, `when` predicates, `on_error` policies, JSON Schema `guard` rules, DAG cycles, worker capabilities, and node `with` options before running. Unknown fields are errors.
-- **Deterministic sans-I/O core**: `src/Scheduler.zig` and `src/Cache.zig` drive bounded concurrency, token & `max_duration_ms` budget ceilings, RFC 6901 `when` branching, `join: any`, SHA-256 `cache: true` memoization, retries, non-caching `on_error: fallback` recovery, cancelation, and atomic checkpoint/resume identically in native `std.Io` and `wasm32`.
-- **Zero-hop WASM + multiplexed workers**: Portable nodes (`template`, `json`, `extract`, `map`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`) run in-memory inside `dagobert.wasm`; external nodes (`llm`, `embed`, `http`, `shell`, custom handlers) multiplex over Web Workers or authenticated `WebSocket` pools (`dagobert worker`).
-- **Offline CI evals, wave plans & traces**: `dagobert eval` / `runtime.eval()` runs mocked `.eval.yaml` regression suites (with `defaults`, Cartesian `matrix` sweeps, simulated `duration_ms`, and `-filter`); `dagobert plan` predicts execution waves; `dagobert graph` exports `mermaid`/`dot`/`json`; `-trace` emits sanitized Chrome/Perfetto timelines; secrets stay strictly in env vars.
+<p align="center">
+<a href="#install">Install</a> ·
+<a href="#features">Features</a> ·
+<a href="#quick-start">Quick start</a> ·
+<a href="#usage">Usage</a> ·
+<a href="#build-from-source">Build from source</a> ·
+<a href="#security">Security</a>
+</p>
+
+<p align="center">
+  <img src="assets/console.png" alt="Dagobert WebAssembly studio and worker console" width="880" />
+</p>
+
+```yaml
+name: ask-docs
+budget: { max_total_tokens: 4000, max_duration_ms: 10000 }
+inputs:
+  query: { type: string, required: true }
+nodes:
+  - id: chunks
+    type: chunk
+    cache: true
+    with: { strategy: markdown, max_chars: 300, text: "# Budgets\nRuns stop when token limits are reached." }
+  - id: hits
+    type: rank
+    depends_on: [chunks]
+    with: { metric: bm25, query: "{{inputs.query}}", candidates_from: chunks, top_k: 2 }
+  - id: answer
+    type: llm
+    depends_on: [hits]
+    retry: { max_attempts: 3, backoff_ms: 250 }
+    with: { provider: openai, model: gpt-4o-mini, api_key_env: OPENAI_API_KEY, prompt: "Answer '{{inputs.query}}' from {{hits}}" }
+outputs:
+  answer: { node: answer }
+```
+
+## Install
+
+Zig 0.16.0 is required.
+
+```bash
+zig fetch --save git+https://github.com/dbrrt/dagobert.git
+```
+
+```zig
+const dagobert_dep = b.dependency("dagobert", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("dagobert", dagobert_dep.module("dagobert"));
+```
+
+A checkout can use `.dagobert = .{ .path = "../dagobert" }` instead of a fetch.
+
+## Features
+
+- Validates inputs, outputs, budgets, JSON Schemas, node options, and dependency cycles before any node runs.
+- Enforces token and duration budgets, bounded concurrency, conditional `when` branches, retries, fallbacks, checkpoints, and content-addressed caching.
+- Runs ten portable data and retrieval nodes in memory inside `dagobert.wasm` with no external dependencies.
+- Streams `llm`, `embed`, `http`, and custom handlers across Web Workers or authenticated `dagobert worker` pools.
+- Runs offline `.eval.yaml` regression suites with mocked outputs, matrix sweeps, and token assertions in CI.
+- Exports execution wave plans, Mermaid and Graphviz graphs, and Chrome Trace timelines.
 
 ## Quick start
 
-Requires Zig 0.16 (`build.zig.zon`) on Linux or macOS (`libyaml` 0.2.7 is compiled in automatically).
+Four steps build the native binary and WebAssembly bundle, run an offline workflow and regression suite, and open the browser console.
 
-```sh
+Build `bin/dagobert` and `bin/dagobert.wasm`:
+
+```bash
 make build
-./bin/dagobert validate -input query="token budgets" examples/hybrid-chunk-rag.yaml
-./bin/dagobert plan -input query="token budgets" examples/hybrid-chunk-rag.yaml
-./bin/dagobert graph -format mermaid examples/hybrid-chunk-rag.yaml
-./bin/dagobert eval examples/hybrid-chunk-rag.eval.yaml
-./bin/dagobert eval -filter "service=svc-auth" examples/resilient-extract-map.eval.yaml
-./bin/dagobert run -input query="token budgets" -outputs-only examples/hybrid-chunk-rag.yaml
-./bin/dagobert run -concurrency 4 -cache run.cache.json -checkpoint run.cp.json -trace run.trace.json examples/portable-pipeline.yaml
-
-# Authenticated WebSocket worker pool (add --allow-shell only in trusted environments):
-DAGOBERT_TOKEN=... ./bin/dagobert worker -listen 127.0.0.1:7070 -auth-env DAGOBERT_TOKEN
-DAGOBERT_TOKEN=... ./bin/dagobert run -worker ws://127.0.0.1:7070 -worker-auth-env DAGOBERT_TOKEN examples/resilient-pipeline.yaml
 ```
 
-### Browser / WebAssembly SDK (`web/`)
+Run an offline chunked-retrieval workflow:
+
+```bash
+./bin/dagobert run -input query="How do token budgets protect DAG runs?" -outputs-only examples/hybrid-chunk-rag.yaml
+```
+
+Run an offline `.eval.yaml` regression suite:
+
+```bash
+./bin/dagobert eval examples/resilient-extract-map.eval.yaml
+```
+
+Serve the repository root and open `http://127.0.0.1:8080/web/demo.html`:
+
+```bash
+python3 -m http.server 8080
+```
+
+## Usage
+
+Run a workflow in the browser or Node.js 20+ through `dagobert.wasm`:
 
 ```js
 import { Dagobert, WorkerPool } from "./web/dagobert.js";
@@ -37,100 +111,59 @@ const runtime = await Dagobert.load("/bin/dagobert.wasm");
 const pool = new WorkerPool();
 await pool.connectWebSocket("ws://127.0.0.1:7070", { token: process.env.DAGOBERT_TOKEN });
 
-runtime.validate(workflowYaml, { capabilities: pool.capabilities(), inputs });
 const plan = runtime.plan(workflowYaml, { capabilities: pool.capabilities(), inputs });
-const evalReport = runtime.eval(workflowYaml, suiteYaml, { filter: "" });
 const report = await runtime.run(workflowYaml, { pool, inputs, cache: true, trace: true });
 ```
 
-Run `make test-web` for the Node 20+ WASM/worker integration suite, or serve the repo root over HTTP and open `web/demo.html`.
+Start an authenticated remote worker and dispatch a workflow to it:
 
-## Workflow & `.eval.yaml` format
-
-See `examples/` (`portable-pipeline.yaml`, `resilient-pipeline.yaml`, `conditional-router.yaml`, `semantic-rag.yaml`, `hybrid-chunk-rag.{yaml,eval.yaml}`, `resilient-extract-map.{yaml,eval.yaml}`) for complete runnable pipelines.
-
-```yaml
-name: mini-rag
-budget: { max_input_tokens: 4000, max_output_tokens: 1500, max_total_tokens: 5000, max_duration_ms: 15000 }
-inputs:
-  query: { type: string, required: true }
-nodes:
-  - id: chunks
-    type: chunk
-    cache: true
-    with: { strategy: markdown, max_chars: 300, text: "# Docs\nScheduler.zig enforces budgets sans-I/O." }
-  - id: hits
-    type: rank
-    depends_on: [chunks]
-    with: { metric: bm25, query: "{{inputs.query}}", candidates_from: chunks, top_k: 2 }
-  - id: answer
-    type: llm
-    depends_on: [hits]
-    when: { node: hits, pointer: /0/score, gte: 0.05 }
-    retry: { max_attempts: 3, backoff_ms: 250 }
-    with: { provider: openai, model: gpt-4o-mini, api_key_env: OPENAI_API_KEY, prompt: "Answer '{{inputs.query}}' as JSON {answer} from {{hits}}" }
-  - id: verified
-    type: guard
-    depends_on: [answer]
-    with:
-      from: answer
-      schema:
-        type: object
-        required: [answer]
-        properties: { answer: { type: string, minLength: 4 } }
-outputs:
-  answer: { node: verified, pointer: /answer }
+```bash
+DAGOBERT_TOKEN=... ./bin/dagobert worker -listen 127.0.0.1:7070 -auth-env DAGOBERT_TOKEN
+DAGOBERT_TOKEN=... ./bin/dagobert run -worker ws://127.0.0.1:7070 -worker-auth-env DAGOBERT_TOKEN examples/resilient-pipeline.yaml
 ```
 
-- **Node policies**: `depends_on`, `join: all | any`, `when` (`node` or `input`, optional RFC 6901 `pointer`, and `equals` / `not_equals` / `contains` / `starts_with` / `ends_with` / `is_empty` / `in` / `exists` / `gt` / `gte` / `lt` / `lte`), `cache: true`, `timeout_ms`, `retry` (`max_attempts`, `backoff_ms`, `max_backoff_ms`), `on_error` (`policy: fail | fallback`, `fallback`).
-- **Offline `.eval.yaml` suites**: Declare `workflow`, optional `share_cache: true`, suite-wide `defaults` (`inputs`, `mocks`), and `cases` with optional `matrix` Cartesian sweeps (`{{matrix.<axis>}}`), `inputs`, per-node `mocks` (`output`, `failure`, `usage`, `duration_ms`), and `expect` (`succeeded`, `budget_exceeded`, `max_total_tokens`, `max_duration_ms`, `fallbacks_used`, `node_status`, `node_fallback`, `outputs`). Filter cases via `-filter <substring>` or `runtime.eval(..., { filter })`.
+See [`examples/`](examples/) for complete workflows and `.eval.yaml` suites.
 
-## Built-in node types
-
-| Type | WASM | Purpose & key `with` options |
-| --- | --- | --- |
-| `template` | Zero-hop | `{{node_id}}` / `{{inputs.key}}` / `{{vars.key}}` substitution (`template`, `vars`, `strict`, `trim`) |
-| `json` | Zero-hop | RFC 6901 pointer extraction or object merge (`from`, `pointer`, `merge`, `stringify`, `raw`) |
-| `extract` | Zero-hop | Structured JSON, fenced block, delimiter & line extractor (`from` or `text`, `mode: json\|fenced\|between\|lines`, `language`, `start`/`end`, `occurrence`, `index`, `strip`) |
-| `map` | Zero-hop | JSON array filter, sort, slice & projection (`from`, `pointer`, `where`, `sort_by`, `order`, `offset`, `limit`, `select`/`extract_pointer`/`template`, `join_separator`, `max_bytes`) |
-| `guard` | Zero-hop | Policy, format & recursive JSON Schema assertion (`from`, `not_empty`, `contains`, `forbid`, `max_bytes`, `format`, `schema`) |
-| `coalesce` | Zero-hop | Branch selector for `join: any` diamonds (`prefer`, `default`, `require_non_empty`, `format`) |
-| `rank` | Zero-hop | Top-K vector (`cosine`, `dot`, `euclidean`) & lexical (`bm25`, `jaccard`) retrieval (`query`/`query_from`, `candidates`/`candidates_from`, `top_k`, `min_score`) |
-| `switch` | Zero-hop | Categorical mapper (`on` or `from` + `pointer`, `cases`, `default`, `case_sensitive`, `format`) |
-| `chunk` | Zero-hop | UTF-8 & Markdown splitter (`text` or `from` + `pointer`, `strategy: fixed\|sentences\|paragraphs\|markdown`, `max_chars`, `overlap`, `max_chunks`) |
-| `aggregate` | Zero-hop | Multi-branch reducer & consensus (`op: collect\|concat\|flatten\|merge\|stats\|vote`, `sources`/`from`, `value_pointer`, `dedupe_pointer`, `limit`) |
-| `http` | Worker / native | HTTP/HTTPS requests (`url`, `method`, `headers`, `body`, `max_bytes`; auth headers use `env:VAR`) |
-| `embed` | Worker / native | `/v1/embeddings` vector generation with L2 normalization & token usage (`model`, `input`, `api_key_env`, `dimensions`) |
-| `llm` | Worker / native | OpenAI & Anthropic streaming, structured outputs & tools (`provider`, `model`, `prompt`, `system`, `api_key_env`, `response_format`, `tools`) |
-| `shell` | Opt-in | `sh -c <command>` with direct dependencies' outputs passed as JSON on `stdin` (trusted workflows only) |
-
-## Layout
-
-| Path | Purpose |
+| Name | What it does |
 | --- | --- |
-| `src/main.zig` | CLI (`validate`, `run`, `graph`, `plan`, `eval`, `worker`) and executor registration |
-| `src/root.zig` | Public Zig library module entry point |
-| `src/dag.zig` | Standalone graph validation and topological ordering |
-| `src/yaml.zig` | Strict YAML decoder on compiled-in `libyaml` |
-| `src/workflow.zig` | Workflow, `budget`, `inputs`, `outputs`, `when` & policy schema decoder |
-| `src/Scheduler.zig` | Sans-I/O DAG state machine, budget/retry/branching engine & checkpoint codec |
-| `src/Cache.zig` | Sans-I/O SHA-256 node memoization store |
-| `src/Engine.zig` | Concurrent `std.Io` native runner |
-| `src/eval_runner.zig` | Offline `.eval.yaml` parser, mock executor, assertion engine & reporters |
-| `src/graph_export.zig` | Sans-I/O DAG exporter (`mermaid`, `dot`, `json`) |
-| `src/plan_export.zig` | Sans-I/O topological wave planner (`text`, `json`) |
-| `src/Trace.zig` | Lock-free Chrome Trace Event (`chrome://tracing` / Perfetto) collector |
-| `src/Executor.zig` | Pluggable node interface, `ChunkSink` & `Usage` |
-| `src/executor/*` | Built-in node executors |
-| `src/http_transport.zig` | Mockable HTTP & environment secret transport |
-| `src/protocol.zig`, `src/ws.zig` | Multiplexed worker wire protocol & RFC 6455 WebSocket engine |
-| `src/Worker.zig`, `src/WorkerClient.zig` | WebSocket worker server & client pool |
-| `src/wasm.zig` | `wasm32-wasi` reactor C-ABI |
-| `src/Logger.zig` | Structured JSON/key-value logger |
-| `examples/` | Runnable reference workflows and `.eval.yaml` suite |
-| `web/` | Browser ESM SDK (`dagobert.js`, `dagobert.d.ts`, `web-worker.js`, `demo.html`, `test.mjs`) |
-| `.specify/` | Spec Kit templates and [constitution](.specify/memory/constitution.md) |
+| `dagobert validate <workflow.yaml>` | Checks schema, inputs, capabilities, and dependency cycles without running nodes |
+| `dagobert plan <workflow.yaml>` | Prints predicted execution waves, cache hits, and conditional branches (`text` or `json`) |
+| `dagobert graph <workflow.yaml>` | Exports the workflow graph as `mermaid`, `dot`, or `json` |
+| `dagobert run <workflow.yaml>` | Executes the workflow with optional `-cache`, `-checkpoint`, `-resume`, `-outputs-only`, and `-trace` |
+| `dagobert eval <suite.yaml>` | Runs mocked offline regression cases with optional `-filter` and `-format json` |
+| `dagobert worker` | Serves remote node execution with optional `-listen`, `-concurrency`, `-auth-env`, and `-allow-origin` |
 
-## Development
+The first ten node types run directly inside `dagobert.wasm` and natively; `http`, `embed`, `llm`, and `shell` run natively or on a worker.
 
-Follow `.specify/memory/constitution.md` and run `make check` (ThreadSanitizer tests, `wasm32` build, `zig fmt --check`) before merging.
+| Name | What it does |
+| --- | --- |
+| `template` | Substitutes `{{node_id}}`, `{{inputs.key}}`, and `{{vars.key}}` placeholders |
+| `json` | Extracts values by JSON Pointer or merges dependency objects |
+| `extract` | Pulls structured JSON, fenced blocks, delimited spans, or lines out of text |
+| `map` | Filters, sorts, slices, and projects JSON arrays |
+| `guard` | Asserts non-empty output, forbidden substrings, byte limits, formats, and JSON Schemas |
+| `coalesce` | Picks the first available result across `join: any` branches |
+| `rank` | Scores top-K candidates with `cosine`, `dot`, `euclidean`, `bm25`, or `jaccard` |
+| `switch` | Maps an input or JSON Pointer value across named cases and a default |
+| `chunk` | Splits UTF-8 or Markdown documents by fixed size, sentences, paragraphs, or headings |
+| `aggregate` | Reduces branches with `collect`, `concat`, `flatten`, `merge`, `stats`, or majority `vote` |
+| `http` | Sends HTTP or HTTPS requests with `env:VAR` header expansion |
+| `embed` | Generates normalized `/v1/embeddings` vectors and records token usage |
+| `llm` | Streams OpenAI and Anthropic completions, structured JSON outputs, and tool calls |
+| `shell` | Runs `sh -c <command>` with direct dependencies passed as JSON on standard input |
+
+## Build from source
+
+Run these in a checkout, or run `make check` and `make test-web` to verify both native and WebAssembly builds.
+
+| Task | Description |
+| --- | --- |
+| `zig build -Doptimize=ReleaseSafe` | Builds `zig-out/bin/dagobert` |
+| `zig build wasm` | Builds standalone `dagobert.wasm` for browsers and Web Workers |
+| `zig build test` | Runs the test suite under ThreadSanitizer |
+| `zig build test -Dtest-filter="<name>"` | Runs tests whose name contains `<name>` |
+| `zig build run -- <args>` | Builds and runs `dagobert` with `<args>` |
+
+## Security
+
+The `shell` node and `dagobert worker -allow-shell` run arbitrary host commands when given untrusted workflows; leave `-allow-shell` off on shared workers and reference secrets via `api_key_env` or `env:VAR` headers rather than putting keys in YAML.
