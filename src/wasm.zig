@@ -2,7 +2,7 @@
 //!
 //! Exposes instant client-side workflow validation, zero-hop in-WASM execution
 //! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`,
-//! `chunk`, `aggregate`),
+//! `chunk`, `aggregate`, `extract`, `map`),
 //! and step-driven generation of worker `submit` / `cancel` frames for remote
 //! WebSocket or local browser Web Workers.
 
@@ -22,10 +22,12 @@ const aggregate_exec = @import("executor/aggregate.zig");
 const chunk_exec = @import("executor/chunk.zig");
 const coalesce_exec = @import("executor/coalesce.zig");
 const embed_exec = @import("executor/embed.zig");
+const extract_exec = @import("executor/extract.zig");
 const guard_exec = @import("executor/guard.zig");
 const http_exec = @import("executor/http.zig");
 const json_exec = @import("executor/json.zig");
 const llm_exec = @import("executor/llm.zig");
+const map_exec = @import("executor/map.zig");
 const rank_exec = @import("executor/rank.zig");
 const switch_exec = @import("executor/switch.zig");
 const template_exec = @import("executor/template.zig");
@@ -98,7 +100,9 @@ fn isPortableBuiltin(node_type: []const u8) bool {
         std.mem.eql(u8, node_type, "rank") or
         std.mem.eql(u8, node_type, "switch") or
         std.mem.eql(u8, node_type, "chunk") or
-        std.mem.eql(u8, node_type, "aggregate");
+        std.mem.eql(u8, node_type, "aggregate") or
+        std.mem.eql(u8, node_type, "extract") or
+        std.mem.eql(u8, node_type, "map");
 }
 
 const BuiltinCheck = union(enum) {
@@ -115,6 +119,8 @@ fn validateBuiltinConfig(arena: Allocator, node_type: []const u8, with: std.json
     if (std.mem.eql(u8, node_type, "switch")) return .{ .checked = try switch_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "chunk")) return .{ .checked = try chunk_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "aggregate")) return .{ .checked = try aggregate_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "extract")) return .{ .checked = try extract_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "map")) return .{ .checked = try map_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "http")) return .{ .checked = try http_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "embed")) return .{ .checked = try embed_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "llm")) return .{ .checked = try llm_exec.validateConfig(arena, with) };
@@ -130,6 +136,8 @@ fn validateBuiltinReferences(arena: Allocator, node_type: []const u8, with: std.
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "extract")) return extract_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "map")) return map_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "http")) return http_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "embed")) return embed_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "llm")) return llm_exec.validateConfigReferences(arena, with, refs);
@@ -157,6 +165,8 @@ fn evalPortable(arena: Allocator, node_type: []const u8, req: Executor.Request) 
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "extract")) return extract_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "map")) return map_exec.eval(arena, req);
     unreachable;
 }
 
@@ -235,7 +245,7 @@ fn validateWorkflowForWasm(
     return graph;
 }
 
-const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate" };
+const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate", "extract", "map" };
 
 pub export fn dagobert_abi_version() u32 {
     return protocol.protocol_version;
@@ -2779,4 +2789,116 @@ test "WASM session supports on_error fallback without poisoning cache and enforc
     try testing.expect(elapsed_res.object.get("done").?.bool);
     try testing.expectEqual(@as(usize, 1), elapsed_res.object.get("cancel_ids").?.array.items.len);
     try testing.expect(std.mem.indexOf(u8, elapsed_res.object.get("budget_exceeded").?.string, "max_duration_ms budget exceeded") != null);
+}
+
+test "wasm executes zero-hop extract and map pipeline and rejects invalid references upfront" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Upfront reference check catches missing depends_on for `extract` / `map`.
+    const bad_yaml =
+        \\name: bad-map-ref
+        \\nodes:
+        \\  - id: raw
+        \\    type: template
+        \\    with:
+        \\      template: "[]"
+        \\  - id: mapped
+        \\    type: map
+        \\    with:
+        \\      from: raw
+    ;
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(bad_yaml.ptr, bad_yaml.len, null, 0));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "depends_on") != null);
+
+    const wf_yaml =
+        \\name: wasm-extract-map
+        \\inputs:
+        \\  prefix: { type: string, default: "TASK" }
+        \\nodes:
+        \\  - id: raw_reply
+        \\    type: template
+        \\    with:
+        \\      template: |
+        \\        Conversational preamble with {noise}:
+        \\        ```json
+        \\        [
+        \\          {"title":"Write docs","priority":2,"owner":"ada"},
+        \\          {"title":"Ship WASM","priority":1,"owner":"bob"},
+        \\          {"title":"Skip draft","priority":9,"owner":""}
+        \\        ]
+        \\        ```
+        \\        ```sql
+        \\        SELECT id FROM tasks;
+        \\        ```
+        \\  - id: sql_block
+        \\    type: extract
+        \\    depends_on: [raw_reply]
+        \\    with:
+        \\      from: raw_reply
+        \\      mode: fenced
+        \\      language: sql
+        \\  - id: parsed_tasks
+        \\    type: extract
+        \\    depends_on: [raw_reply]
+        \\    with:
+        \\      from: raw_reply
+        \\      mode: json
+        \\  - id: active_tasks
+        \\    type: map
+        \\    depends_on: [parsed_tasks]
+        \\    with:
+        \\      from: parsed_tasks
+        \\      where:
+        \\        pointer: /owner
+        \\        is_empty: false
+        \\      sort_by:
+        \\        pointer: /priority
+        \\        order: asc
+        \\      select:
+        \\        title: /title
+        \\        owner: /owner
+        \\        priority: /priority
+        \\  - id: summary
+        \\    type: map
+        \\    depends_on: [active_tasks]
+        \\    with:
+        \\      from: active_tasks
+        \\      template: "{{inputs.prefix}}-{{index}}: {{item.title}} (@{{item.owner}})"
+        \\      join_separator: " | "
+        \\outputs:
+        \\  summary: summary
+        \\  sql: sql_block
+    ;
+
+    const empty_caps = "[]";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, empty_caps.ptr, empty_caps.len));
+    const val = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    // Both extract and map are portable local built-ins requiring zero external worker capabilities.
+    for (val.object.get("nodes").?.array.items) |node_obj| {
+        try testing.expectEqualStrings("local", node_obj.object.get("execution").?.string);
+    }
+
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, null, 0);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    // Zero-hop execution completes the entire 5-node DAG in a single step!
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step.object.get("done").?.bool);
+    try testing.expectEqual(@as(usize, 0), step.object.get("dispatch").?.array.items.len);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqualStrings(
+        "TASK-0: Ship WASM (@bob) | TASK-1: Write docs (@ada)",
+        rep.object.get("outputs").?.object.get("summary").?.string,
+    );
+    try testing.expectEqualStrings(
+        "SELECT id FROM tasks;",
+        rep.object.get("outputs").?.object.get("sql").?.string,
+    );
 }

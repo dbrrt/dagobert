@@ -2095,3 +2095,170 @@ test "Engine enforces budget.max_duration_ms deadline and does not mask canceled
     try testing.expect(!rep.results[0].fallback_used);
     try testing.expectEqual(Scheduler.Status.skipped, rep.results[1].status);
 }
+
+test "chains raw LLM prose through extract json, guard schema, and json pointer" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const extract_exec = @import("executor/extract.zig");
+    const guard_exec = @import("executor/guard.zig");
+    const json_exec = @import("executor/json.zig");
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "template", template_exec.executor },
+            .{ "extract", extract_exec.executor },
+            .{ "guard", guard_exec.executor },
+            .{ "json", json_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: prose-extract-guard-json
+        \\nodes:
+        \\  - id: raw_llm
+        \\    type: template
+        \\    with:
+        \\      template: |
+        \\        Sure! Here is the structured analysis (note {draft} placeholder):
+        \\        ```json
+        \\        {"verdict":"approve","confidence":0.94,"reasons":["clean-dag","zero-hop"]}
+        \\        ```
+        \\        Hope this helps!
+        \\  - id: extracted
+        \\    type: extract
+        \\    depends_on: [raw_llm]
+        \\    with:
+        \\      from: raw_llm
+        \\      mode: json
+        \\  - id: validated
+        \\    type: guard
+        \\    depends_on: [extracted]
+        \\    with:
+        \\      from: extracted
+        \\      schema:
+        \\        type: object
+        \\        required: [verdict, confidence, reasons]
+        \\        additionalProperties: false
+        \\        properties:
+        \\          verdict:
+        \\            type: string
+        \\            enum: [approve, reject]
+        \\          confidence:
+        \\            type: number
+        \\            minimum: 0.5
+        \\          reasons:
+        \\            type: array
+        \\            minItems: 1
+        \\            items:
+        \\              type: string
+        \\  - id: verdict
+        \\    type: json
+        \\    depends_on: [validated]
+        \\    with:
+        \\      from: validated
+        \\      pointer: /verdict
+        \\outputs:
+        \\  verdict: verdict
+    , &diag);
+
+    _ = try engine.validate(a, wf, &diag);
+    const rep = try engine.run(a, io, wf, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expectEqualStrings("approve", rep.results[3].output);
+    try testing.expectEqualStrings("approve", rep.outputs[0].value);
+}
+
+test "chains chunk -> rank -> map filtering, citation projection, and markdown bullets" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const chunk_exec = @import("executor/chunk.zig");
+    const rank_exec = @import("executor/rank.zig");
+    const map_exec = @import("executor/map.zig");
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "chunk", chunk_exec.executor },
+            .{ "rank", rank_exec.executor },
+            .{ "map", map_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: chunk-rank-map
+        \\inputs:
+        \\  topic: { type: string, default: "WASM" }
+        \\nodes:
+        \\  - id: chunks
+        \\    type: chunk
+        \\    with:
+        \\      strategy: markdown
+        \\      max_chars: 180
+        \\      text: |
+        \\        # WASM Runtime
+        \\        WebAssembly runs portable extract and map nodes zero-hop in memory.
+        \\
+        \\        # Network Retry
+        \\        Exponential backoff retries transient HTTP status codes cleanly.
+        \\
+        \\        # WASM Sandbox
+        \\        WebAssembly linear memory isolates untrusted workflow evaluation.
+        \\  - id: ranked
+        \\    type: rank
+        \\    depends_on: [chunks]
+        \\    with:
+        \\      metric: bm25
+        \\      query: "WebAssembly portable zero-hop memory"
+        \\      candidates_from: chunks
+        \\      text_pointer: /text
+        \\      id_pointer: /id
+        \\      top_k: 3
+        \\  - id: projected
+        \\    type: map
+        \\    depends_on: [ranked]
+        \\    with:
+        \\      from: ranked
+        \\      where:
+        \\        pointer: /score
+        \\        gt: 0.1
+        \\      sort_by:
+        \\        pointer: /score
+        \\        order: desc
+        \\      select:
+        \\        id: /id
+        \\        heading: /item/heading
+        \\        score: /score
+        \\  - id: bullets
+        \\    type: map
+        \\    depends_on: [projected]
+        \\    with:
+        \\      from: projected
+        \\      template: "- [{{inputs.topic}} #{{index}}] {{item.id}} ({{item.heading}})"
+        \\      join_separator: "\n"
+        \\outputs:
+        \\  citations: bullets
+    , &diag);
+
+    _ = try engine.validate(a, wf, &diag);
+    const rep = try engine.run(a, io, wf, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expect(std.mem.indexOf(u8, rep.outputs[0].value, "[WASM #0] chunk-0 (WASM Runtime)") != null);
+    try testing.expect(std.mem.indexOf(u8, rep.outputs[0].value, "WASM Sandbox") != null);
+}

@@ -279,14 +279,16 @@ export type PortableNodeType =
   | "rank"
   | "switch"
   | "chunk"
-  | "aggregate";
+  | "aggregate"
+  | "extract"
+  | "map";
 
 export interface RunOptions {
   pool?: WorkerPool;
   handlers?: Record<string, NodeHandler>;
   inputs?: Record<string, unknown>;
   concurrency?: number;
-  /** Override which portable built-ins (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`) run locally in WASM. */
+  /** Override which portable built-ins (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`, `extract`, `map`) run locally in WASM. */
   localTypes?: string[];
   capabilities?: string[];
   resumeFrom?: NodeResult[];

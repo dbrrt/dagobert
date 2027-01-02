@@ -29,6 +29,8 @@ const executors: std.StaticStringMap(Executor) = .initComptime(.{
     .{ "switch", @import("executor/switch.zig").executor },
     .{ "chunk", @import("executor/chunk.zig").executor },
     .{ "aggregate", @import("executor/aggregate.zig").executor },
+    .{ "extract", @import("executor/extract.zig").executor },
+    .{ "map", @import("executor/map.zig").executor },
     .{ "http", @import("executor/http.zig").executor },
     .{ "embed", @import("executor/embed.zig").executor },
     .{ "llm", @import("executor/llm.zig").executor },
@@ -43,13 +45,15 @@ const safe_worker_executors: std.StaticStringMap(Executor) = .initComptime(.{
     .{ "switch", @import("executor/switch.zig").executor },
     .{ "chunk", @import("executor/chunk.zig").executor },
     .{ "aggregate", @import("executor/aggregate.zig").executor },
+    .{ "extract", @import("executor/extract.zig").executor },
+    .{ "map", @import("executor/map.zig").executor },
     .{ "http", @import("executor/http.zig").executor },
     .{ "embed", @import("executor/embed.zig").executor },
     .{ "llm", @import("executor/llm.zig").executor },
 });
 
-const all_capabilities: []const []const u8 = &.{ "shell", "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate", "http", "embed", "llm" };
-const safe_capabilities: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate", "http", "embed", "llm" };
+const all_capabilities: []const []const u8 = &.{ "shell", "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate", "extract", "map", "http", "embed", "llm" };
+const safe_capabilities: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate", "extract", "map", "http", "embed", "llm" };
 
 const usage =
     \\usage:
@@ -739,6 +743,8 @@ test {
     _ = @import("executor/switch.zig");
     _ = @import("executor/chunk.zig");
     _ = @import("executor/aggregate.zig");
+    _ = @import("executor/extract.zig");
+    _ = @import("executor/map.zig");
     _ = @import("executor/http.zig");
     _ = @import("executor/embed.zig");
     _ = @import("executor/llm.zig");

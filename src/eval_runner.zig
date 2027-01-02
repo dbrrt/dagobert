@@ -19,10 +19,12 @@ const aggregate_exec = @import("executor/aggregate.zig");
 const chunk_exec = @import("executor/chunk.zig");
 const coalesce_exec = @import("executor/coalesce.zig");
 const embed_exec = @import("executor/embed.zig");
+const extract_exec = @import("executor/extract.zig");
 const guard_exec = @import("executor/guard.zig");
 const http_exec = @import("executor/http.zig");
 const json_exec = @import("executor/json.zig");
 const llm_exec = @import("executor/llm.zig");
+const map_exec = @import("executor/map.zig");
 const rank_exec = @import("executor/rank.zig");
 const switch_exec = @import("executor/switch.zig");
 const template_exec = @import("executor/template.zig");
@@ -931,7 +933,9 @@ fn isPortableBuiltin(node_type: []const u8) bool {
         std.mem.eql(u8, node_type, "rank") or
         std.mem.eql(u8, node_type, "switch") or
         std.mem.eql(u8, node_type, "chunk") or
-        std.mem.eql(u8, node_type, "aggregate");
+        std.mem.eql(u8, node_type, "aggregate") or
+        std.mem.eql(u8, node_type, "extract") or
+        std.mem.eql(u8, node_type, "map");
 }
 
 const BuiltinCheck = union(enum) {
@@ -948,6 +952,8 @@ fn validateKnownBuiltinConfig(arena: Allocator, node_type: []const u8, with: std
     if (std.mem.eql(u8, node_type, "switch")) return .{ .checked = try switch_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "chunk")) return .{ .checked = try chunk_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "aggregate")) return .{ .checked = try aggregate_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "extract")) return .{ .checked = try extract_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "map")) return .{ .checked = try map_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "http")) return .{ .checked = try http_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "embed")) return .{ .checked = try embed_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "llm")) return .{ .checked = try llm_exec.validateConfig(arena, with) };
@@ -968,6 +974,8 @@ fn validateKnownBuiltinReferences(
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "extract")) return extract_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "map")) return map_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "http")) return http_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "embed")) return embed_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "llm")) return llm_exec.validateConfigReferences(arena, with, refs);
@@ -995,6 +1003,8 @@ fn evalPortableBuiltin(arena: Allocator, node_type: []const u8, req: Executor.Re
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "extract")) return extract_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "map")) return map_exec.eval(arena, req);
     unreachable;
 }
 
@@ -1567,6 +1577,8 @@ const test_executors: std.StaticStringMap(Executor) = .initComptime(.{
     .{ "switch", switch_exec.executor },
     .{ "chunk", chunk_exec.executor },
     .{ "aggregate", aggregate_exec.executor },
+    .{ "extract", extract_exec.executor },
+    .{ "map", map_exec.executor },
     .{ "http", http_exec.executor },
     .{ "embed", embed_exec.executor },
     .{ "llm", llm_exec.executor },
