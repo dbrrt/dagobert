@@ -3,1907 +3,2378 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Dagobert WASM &amp; Worker Studio</title>
+    <title>Dagobert Studio</title>
     <style>
       :root {
         color-scheme: dark;
-        --bg: #0d1117;
-        --panel: #161b22;
-        --border: #30363d;
-        --text: #e6edf3;
-        --muted: #8b949e;
-        --accent: #58a6ff;
-        --ok: #3fb950;
-        --err: #f85149;
-        --warn: #d29922;
+        --bg: #0b0e14;
+        --surface: #11161f;
+        --card: #161c27;
+        --card-hover: #1b2331;
+        --border: #232c3b;
+        --border-strong: #334155;
+        --text: #e6edf5;
+        --muted: #8492a6;
+        --subtle: #576579;
+        --accent: #3b82f6;
+        --accent-soft: rgba(59, 130, 246, 0.16);
+        --ok: #22c55e;
+        --ok-soft: rgba(34, 197, 94, 0.14);
+        --cache: #38bdf8;
+        --warn: #f59e0b;
+        --err: #ef4444;
+        --cat-data: #60a5fa;
+        --cat-flow: #a78bfa;
+        --cat-ai: #34d399;
       }
+
       * {
         box-sizing: border-box;
       }
+
+      html,
       body {
         margin: 0;
-        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        height: 100%;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
         background: var(--bg);
         color: var(--text);
-        line-height: 1.45;
+        font-size: 13px;
+        -webkit-font-smoothing: antialiased;
       }
+
+      .app {
+        display: grid;
+        grid-template-rows: 50px 1fr;
+        height: 100vh;
+      }
+
+      /* Top bar */
       header {
         display: flex;
-        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding: 14px 20px;
+        padding: 0 16px;
+        background: var(--surface);
         border-bottom: 1px solid var(--border);
-        background: var(--panel);
+        user-select: none;
       }
-      header h1 {
-        margin: 0;
-        font-size: 1.05rem;
-        font-weight: 600;
-      }
-      .status-pill {
-        font-size: 0.8rem;
-        padding: 3px 10px;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        color: var(--muted);
-      }
-      .status-pill.ready {
-        border-color: var(--ok);
-        color: var(--ok);
-      }
-      .status-pill.warn {
-        border-color: var(--warn);
-        color: var(--warn);
-      }
-      .status-pill.fail {
-        border-color: var(--err);
-        color: var(--err);
-      }
-      .budget-banner {
-        padding: 9px 12px;
-        border-radius: 6px;
-        border: 1px solid var(--err);
-        background: rgba(248, 81, 73, 0.14);
-        color: #ffa198;
-        font-size: 0.83rem;
-        font-weight: 600;
-      }
-      .eval-cases {
+
+      .bar-left,
+      .bar-right {
         display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-      .eval-case-card {
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 8px 10px;
-        background: #0d1117;
-        font-size: 0.81rem;
-      }
-      .eval-case-card.pass {
-        border-color: var(--ok);
-      }
-      .eval-case-card.fail {
-        border-color: var(--err);
-      }
-      .eval-case-header {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: space-between;
-        gap: 8px;
-        font-weight: 600;
-      }
-      .eval-failures {
-        margin: 6px 0 0 16px;
-        padding: 0;
-        color: #ffa198;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.77rem;
-      }
-      main {
-        display: grid;
-        grid-template-columns: minmax(340px, 1fr) minmax(360px, 1.15fr);
-        gap: 16px;
-        padding: 16px 20px;
-      }
-      @media (max-width: 900px) {
-        main {
-          grid-template-columns: 1fr;
-        }
-      }
-      .card {
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 14px;
-        display: flex;
-        flex-direction: column;
+        align-items: center;
         gap: 10px;
       }
-      .card h2 {
-        margin: 0;
-        font-size: 0.9rem;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
-        color: var(--muted);
-      }
-      .toolbar {
+
+      .brand {
         display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
         align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 14px;
+        letter-spacing: -0.01em;
+        margin-right: 4px;
       }
+
+      .brand-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--muted);
+        box-shadow: 0 0 0 3px rgba(132, 146, 166, 0.15);
+      }
+
+      .brand-dot.ready {
+        background: var(--ok);
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+      }
+
+      .divider {
+        width: 1px;
+        height: 20px;
+        background: var(--border);
+      }
+
       button,
       select,
-      input {
-        background: #21262d;
+      input,
+      textarea {
+        font: inherit;
         color: var(--text);
+        background: var(--card);
         border: 1px solid var(--border);
         border-radius: 6px;
-        padding: 6px 11px;
-        font-size: 0.85rem;
+        outline: none;
       }
+
+      button:focus-visible,
+      select:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible {
+        border-color: var(--accent);
+      }
+
+      select,
+      input {
+        height: 30px;
+        padding: 0 9px;
+        font-size: 12.5px;
+      }
+
+      .query-field {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0 8px;
+        height: 30px;
+      }
+
+      .query-field span {
+        color: var(--muted);
+        font-size: 11.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      .query-field input {
+        border: 0;
+        background: transparent;
+        height: 28px;
+        width: 240px;
+        padding: 0;
+      }
+
       button {
+        height: 30px;
+        padding: 0 11px;
+        font-size: 12.5px;
+        font-weight: 500;
         cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: background 0.12s, border-color 0.12s;
       }
-      button.primary {
-        background: #1f6feb;
-        border-color: #388bfd;
+
+      button:hover:not(:disabled) {
+        background: var(--card-hover);
+        border-color: var(--border-strong);
       }
+
       button:disabled {
-        opacity: 0.5;
+        opacity: 0.45;
         cursor: not-allowed;
       }
-      textarea {
-        width: 100%;
-        min-height: 360px;
-        resize: vertical;
-        background: #090d13;
-        color: var(--text);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 10px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.83rem;
+
+      button.primary {
+        background: var(--accent);
+        border-color: #2563eb;
+        color: #fff;
+        font-weight: 600;
+        padding: 0 14px;
       }
-      .nodes {
+
+      button.primary:hover:not(:disabled) {
+        background: #2563eb;
+      }
+
+      button.ghost {
+        background: transparent;
+        border-color: transparent;
+        color: var(--muted);
+      }
+
+      button.ghost:hover:not(:disabled) {
+        background: var(--card);
+        color: var(--text);
+      }
+
+      button.danger {
+        color: #fca5a5;
+        border-color: rgba(239, 68, 68, 0.35);
+        background: rgba(239, 68, 68, 0.08);
+      }
+
+      .segmented {
+        display: inline-flex;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 2px;
+      }
+
+      .segmented button {
+        height: 24px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .segmented button.active {
+        background: var(--card-hover);
+        color: var(--text);
+      }
+
+      .metric-pill {
+        font-size: 11.5px;
+        color: var(--muted);
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+      }
+
+      .metric-pill.ok {
+        color: #86efac;
+        border-color: rgba(34, 197, 94, 0.35);
+        background: var(--ok-soft);
+      }
+
+      .metric-pill.err {
+        color: #fca5a5;
+        border-color: rgba(239, 68, 68, 0.4);
+        background: rgba(239, 68, 68, 0.12);
+      }
+
+      /* Workspace 3-column grid */
+      .workspace {
+        display: grid;
+        grid-template-columns: 178px 1fr 280px;
+        min-height: 0;
+      }
+
+      /* Left Step Palette */
+      .palette {
+        background: var(--surface);
+        border-right: 1px solid var(--border);
+        padding: 12px 10px;
+        overflow-y: auto;
         display: flex;
-        flex-wrap: wrap;
+        flex-direction: column;
+        gap: 12px;
+        user-select: none;
+      }
+
+      .palette-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        padding: 0 4px;
+      }
+
+      .palette-head h2 {
+        margin: 0;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+
+      .palette-head span {
+        font-size: 11px;
+        color: var(--subtle);
+      }
+
+      .palette-group {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .palette-group-label {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--subtle);
+        padding: 0 4px 2px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+
+      .step-tile {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 8px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        cursor: grab;
+        transition: border-color 0.12s, transform 0.1s, background 0.12s;
+      }
+
+      .step-tile:hover {
+        background: var(--card-hover);
+        border-color: var(--border-strong);
+      }
+
+      .step-tile:active {
+        cursor: grabbing;
+        transform: scale(0.985);
+      }
+
+      .grip {
+        color: var(--subtle);
+        font-size: 11px;
+        letter-spacing: -1px;
+        line-height: 1;
+      }
+
+      .cat-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 2px;
+        flex-shrink: 0;
+      }
+
+      .step-tile-info {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .step-tile-type {
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.2;
+      }
+
+      .step-tile-desc {
+        font-size: 10.5px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* Center Canvas */
+      .stage {
+        position: relative;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        background-color: var(--bg);
+        background-image: radial-gradient(#1f2735 1px, transparent 1px);
+        background-size: 18px 18px;
+      }
+
+      .canvas-scroll {
+        position: relative;
+        flex: 1;
+        overflow: auto;
+      }
+
+      .canvas {
+        position: relative;
+        min-width: 100%;
+        min-height: 100%;
+      }
+
+      .canvas.drop-active {
+        box-shadow: inset 0 0 0 2px rgba(59, 130, 246, 0.35);
+      }
+
+      svg.edges {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        overflow: visible;
+        pointer-events: none;
+      }
+
+      svg.edges path.wire-hit {
+        fill: none;
+        stroke: transparent;
+        stroke-width: 14px;
+        pointer-events: stroke;
+        cursor: pointer;
+      }
+
+      svg.edges path.wire {
+        fill: none;
+        stroke: #334155;
+        stroke-width: 1.75px;
+        transition: stroke 0.15s;
+      }
+
+      svg.edges g.edge-group:hover path.wire {
+        stroke: var(--err);
+        stroke-width: 2.2px;
+      }
+
+      svg.edges path.wire.ok {
+        stroke: rgba(34, 197, 94, 0.65);
+      }
+
+      svg.edges path.wire.cached {
+        stroke: rgba(56, 189, 248, 0.65);
+      }
+
+      svg.edges path.wire.skipped {
+        stroke: #263040;
+        stroke-dasharray: 4 4;
+      }
+
+      svg.edges path.wire-draft {
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 2px;
+        stroke-dasharray: 5 4;
+      }
+
+      /* Step Card on Canvas */
+      .node-card {
+        position: absolute;
+        width: 146px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 9px 11px;
+        cursor: grab;
+        user-select: none;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+        transition: border-color 0.12s, box-shadow 0.12s;
+      }
+
+      .node-card:hover {
+        border-color: var(--border-strong);
+      }
+
+      .node-card.selected {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 2px var(--accent-soft), 0 8px 22px rgba(0, 0, 0, 0.36);
+      }
+
+      .node-card.drop-target {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.32);
+      }
+
+      .node-card.running {
+        border-color: var(--accent);
+      }
+
+      .node-card.succeeded {
+        border-color: rgba(34, 197, 94, 0.55);
+      }
+
+      .node-card.cached {
+        border-color: rgba(56, 189, 248, 0.55);
+      }
+
+      .node-card.fallback {
+        border-color: rgba(245, 158, 11, 0.65);
+      }
+
+      .node-card.failed {
+        border-color: rgba(239, 68, 68, 0.75);
+      }
+
+      .node-card.skipped {
+        border-style: dashed;
+        opacity: 0.55;
+      }
+
+      .node-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-bottom: 5px;
+      }
+
+      .node-type-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--muted);
+        text-transform: lowercase;
+      }
+
+      .node-state {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--bg);
+        color: var(--muted);
+      }
+
+      .node-state.succeeded {
+        color: #86efac;
+        background: var(--ok-soft);
+      }
+
+      .node-state.cached {
+        color: #7dd3fc;
+        background: rgba(56, 189, 248, 0.14);
+      }
+
+      .node-state.fallback {
+        color: #fcd34d;
+        background: rgba(245, 158, 11, 0.16);
+      }
+
+      .node-state.failed {
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.16);
+      }
+
+      .node-id {
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-bottom: 3px;
+      }
+
+      .node-sub {
+        font-size: 11px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      .port {
+        position: absolute;
+        top: 50%;
+        width: 11px;
+        height: 11px;
+        margin-top: -5.5px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 2px solid #475569;
+        cursor: crosshair;
+        transition: transform 0.1s, border-color 0.1s, background 0.1s;
+        z-index: 2;
+      }
+
+      .port:hover,
+      .port.hover {
+        transform: scale(1.28);
+        border-color: var(--accent);
+        background: var(--accent);
+      }
+
+      .port.in {
+        left: -6px;
+      }
+
+      .port.out {
+        right: -6px;
+      }
+
+      /* Canvas hint + bottom output strip */
+      .canvas-hint {
+        position: absolute;
+        top: 12px;
+        left: 14px;
+        font-size: 11.5px;
+        color: var(--subtle);
+        pointer-events: none;
+      }
+
+      .output-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 14px;
+        background: rgba(17, 22, 31, 0.92);
+        backdrop-filter: blur(8px);
+        border-top: 1px solid var(--border);
+        min-height: 42px;
+      }
+
+      .output-chips {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        overflow-x: auto;
+        min-width: 0;
+      }
+
+      .out-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border-radius: 6px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        font-size: 11.5px;
+        max-width: 380px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .out-chip b {
+        color: var(--muted);
+        font-weight: 500;
+      }
+
+      .toast {
+        position: absolute;
+        bottom: 54px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 6px 12px;
+        border-radius: 7px;
+        background: #1e293b;
+        border: 1px solid var(--border-strong);
+        color: var(--text);
+        font-size: 12px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.18s;
+      }
+
+      .toast.show {
+        opacity: 1;
+      }
+
+      /* Right Context Panel */
+      .inspector {
+        background: var(--surface);
+        border-left: 1px solid var(--border);
+        padding: 14px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .panel-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
         gap: 8px;
       }
-      .node-badge {
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 6px 10px;
-        font-size: 0.8rem;
-        background: #0d1117;
+
+      .panel-title h3 {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
       }
-      .node-badge .tag {
-        font-size: 0.72rem;
-        margin-left: 6px;
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .field label {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--muted);
+      }
+
+      .field input,
+      .field select,
+      .field textarea {
+        width: 100%;
+      }
+
+      .field textarea,
+      .code-area {
+        background: var(--bg);
+        padding: 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        line-height: 1.45;
+        resize: vertical;
+      }
+
+      .row-inline {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .dep-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+
+      .dep-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        font-size: 11.5px;
+      }
+
+      .dep-chip button {
+        border: 0;
+        background: transparent;
+        padding: 0;
+        height: auto;
+        color: var(--muted);
+        font-size: 13px;
+        line-height: 1;
+      }
+
+      .output-preview {
+        margin: 0;
+        padding: 8px 9px;
+        border-radius: 6px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        line-height: 1.45;
+        max-height: 180px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        color: #cbd5e1;
+      }
+
+      .eval-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .eval-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 7px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        font-size: 11.5px;
+      }
+
+      .eval-row.pass {
+        border-color: rgba(34, 197, 94, 0.4);
+      }
+
+      .eval-row.fail {
+        border-color: rgba(239, 68, 68, 0.5);
+      }
+
+      .eval-badge {
+        font-size: 10px;
+        font-weight: 700;
         padding: 1px 6px;
         border-radius: 4px;
-        background: #21262d;
-        color: var(--accent);
       }
-      .node-badge.succeeded {
-        border-color: var(--ok);
+
+      .eval-row.pass .eval-badge {
+        color: #86efac;
+        background: var(--ok-soft);
       }
-      .node-badge.cached {
-        border-color: var(--accent);
-        box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.25);
-      }
-      .node-badge.fallback {
-        border-color: var(--warn);
-        box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.28);
-      }
-      .node-badge.fallback .tag {
-        color: var(--warn);
-      }
-      .node-badge.failed {
-        border-color: var(--err);
-      }
-      .node-badge.retrying {
-        border-color: var(--warn);
-      }
-      .node-badge.skipped {
-        border-style: dashed;
-        border-color: var(--muted);
-        color: var(--muted);
-        opacity: 0.8;
-      }
-      .node-badge .policy-tag {
-        font-size: 0.7rem;
-        margin-left: 5px;
-        padding: 1px 5px;
-        border-radius: 4px;
-        background: #1c2128;
-        color: var(--warn);
-      }
-      pre {
-        margin: 0;
-        padding: 10px;
-        background: #090d13;
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        overflow: auto;
-        max-height: 260px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.8rem;
-        white-space: pre-wrap;
+
+      .eval-row.fail .eval-badge {
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.16);
       }
     </style>
   </head>
   <body>
-    <header>
-      <h1>Dagobert — Standalone Browser WASM &amp; Low-Latency Worker Runtime</h1>
-      <span id="wasmStatus" class="status-pill">Loading dagobert.wasm…</span>
-    </header>
-    <main>
-      <section class="card">
-        <h2>Workflow YAML</h2>
-        <div class="toolbar">
-          <select id="presetSelect" aria-label="Preset workflow">
-            <option value="resilient_extract_map">Preset: Resilient Extract &amp; Map (Fallback + Deadline + Matrix Eval)</option>
-            <option value="hybrid_chunk_rag">Preset: Hybrid Chunked RAG (Budget + Chunk + Aggregate + Schema Guard)</option>
-            <option value="semantic_rag">Preset: Semantic RAG (Rank + Switch + Cache + Outputs)</option>
-            <option value="portable">Preset: Zero-Hop Portable WASM</option>
-            <option value="router">Preset: Parameterized Conditional Router</option>
-            <option value="hybrid">Preset: Hybrid WASM + Streaming Web Worker</option>
-            <option value="resilient">Preset: Resilient Retry &amp; Timeout</option>
-            <option value="remote">Preset: Remote Native WebSocket Worker</option>
+    <div class="app">
+      <header>
+        <div class="bar-left">
+          <div class="brand">
+            <span id="wasmDot" class="brand-dot" title="Loading dagobert.wasm"></span>
+            <span>Dagobert</span>
+          </div>
+          <div class="divider"></div>
+          <select id="presetSelect" aria-label="Workflow preset">
+            <option value="rag">Chunked RAG</option>
+            <option value="triage">Incident Triage &amp; Fallback</option>
+            <option value="router">Conditional Router</option>
+            <option value="portable">Zero-Hop Portable</option>
           </select>
-          <button id="validateBtn" type="button">Validate</button>
-          <button id="planBtn" type="button">Dry-Run Plan</button>
-          <button id="runBtn" class="primary" type="button">Run DAG</button>
-          <button id="resumeBtn" type="button" disabled>Resume Checkpoint</button>
-          <button id="cancelBtn" type="button" disabled>Cancel</button>
-        </div>
-        <div class="toolbar">
-          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; cursor: pointer">
-            <input id="cacheToggle" type="checkbox" checked />
-            Memoization Cache
-          </label>
-          <span id="cacheStatus" class="status-pill">Cache: 0 entries</span>
-          <span id="budgetPill" class="status-pill">Budget: none</span>
-          <button id="clearCacheBtn" type="button">Clear Cache</button>
-          <button id="downloadTraceBtn" type="button" disabled>Download Trace JSON</button>
-        </div>
-        <textarea id="yamlInput" spellcheck="false"></textarea>
-        <h2>Workflow Inputs (JSON)</h2>
-        <textarea
-          id="inputsJson"
-          spellcheck="false"
-          style="min-height: 74px"
-          aria-label="Workflow runtime inputs JSON"
-        >{}</textarea>
-        <div class="toolbar" style="justify-content: space-between">
-          <h2>Offline Eval Suite (.eval.yaml)</h2>
-          <div class="toolbar">
-            <input
-              id="evalFilterInput"
-              type="text"
-              placeholder="Filter cases…"
-              style="max-width: 150px"
-              aria-label="Filter eval cases by substring"
-            />
-            <select id="evalFormatSelect" aria-label="Eval output format">
-              <option value="json">Report (Cards + JSON)</option>
-              <option value="text">Report (Text)</option>
-            </select>
-            <button id="runEvalBtn" class="primary" type="button">Run Eval Suite</button>
-            <span id="evalSummaryPill" class="status-pill">Eval: idle</span>
+          <div id="primaryInputWrap" class="query-field">
+            <span id="primaryInputLabel">query</span>
+            <input id="primaryInput" type="text" aria-label="Primary workflow input" />
           </div>
         </div>
-        <textarea
-          id="evalInput"
-          spellcheck="false"
-          style="min-height: 210px"
-          aria-label="Declarative offline evaluation suite YAML"
-        ></textarea>
-        <div class="toolbar">
-          <input
-            id="wsUrl"
-            type="text"
-            value="ws://127.0.0.1:7070"
-            style="flex: 1; min-width: 170px"
-            aria-label="Remote worker WebSocket URL"
-          />
-          <input
-            id="wsToken"
-            type="password"
-            placeholder="Bearer token (optional)"
-            style="min-width: 150px"
-            aria-label="Remote worker bearer token"
-          />
-          <button id="connectWsBtn" type="button">Connect Native Worker</button>
-        </div>
-        <div id="capsInfo" style="font-size: 0.8rem; color: var(--muted)"></div>
-      </section>
 
-      <section class="card">
-        <h2>Topological Plan &amp; Live Node State</h2>
-        <div id="budgetBanner" class="budget-banner" hidden></div>
-        <div id="dagPlan" class="nodes"></div>
-        <div class="toolbar" style="justify-content: space-between">
-          <h2>Dry-Run Execution Wave Plan</h2>
-          <select id="planFormatSelect" aria-label="Execution plan export format">
-            <option value="text">Wave Plan (Text)</option>
-            <option value="json">Wave Plan (JSON)</option>
-          </select>
+        <div class="bar-right">
+          <span id="runMetricPill" class="metric-pill">Loading WASM…</span>
+          <button id="layoutBtn" class="ghost" type="button" title="Snap steps to topological waves">
+            Auto-layout
+          </button>
+          <div class="segmented" role="tablist" aria-label="Right panel view">
+            <button id="tabStep" class="active" type="button">Step</button>
+            <button id="tabYaml" type="button">YAML</button>
+            <button id="tabEvals" type="button">Evals</button>
+          </div>
+          <button id="runBtn" class="primary" type="button">▶ Run</button>
         </div>
-        <pre id="planBox"></pre>
-        <div class="toolbar" style="justify-content: space-between">
-          <h2>DAG Graph Preview</h2>
-          <select id="graphFormatSelect" aria-label="DAG graph export format">
-            <option value="mermaid">Mermaid (flowchart TD)</option>
-            <option value="dot">Graphviz DOT</option>
-            <option value="json">Static Inspection JSON</option>
-          </select>
-        </div>
-        <pre id="graphBox"></pre>
-        <h2>Offline Eval Suite Results</h2>
-        <div id="evalCasesBox" class="eval-cases"></div>
-        <pre id="evalReportBox">Click "Run Eval Suite" to execute offline mocked regression cases inside WASM.</pre>
-        <h2>Declared Workflow Outputs</h2>
-        <pre id="outputsBox">No run outputs yet.</pre>
-        <h2>Live Event &amp; Streaming Output</h2>
-        <pre id="streamLog"></pre>
-        <h2>Report JSON</h2>
-        <pre id="reportBox">Ready.</pre>
-      </section>
-    </main>
+      </header>
+
+      <div class="workspace">
+        <aside class="palette" aria-label="Draggable steps">
+          <div class="palette-head">
+            <h2>Steps</h2>
+            <span>drag to add</span>
+          </div>
+          <div id="paletteGroups"></div>
+        </aside>
+
+        <section class="stage">
+          <div id="canvasScroll" class="canvas-scroll">
+            <div id="canvas" class="canvas">
+              <div class="canvas-hint">
+                Drag steps from the left · drag right port ● to left port ● to connect · click wire to unlink
+              </div>
+              <svg id="edgesSvg" class="edges"></svg>
+              <div id="nodesLayer"></div>
+            </div>
+          </div>
+
+          <div id="toast" class="toast"></div>
+
+          <div class="output-bar">
+            <div id="outputChips" class="output-chips">
+              <span style="color: var(--muted); font-size: 12px">Click ▶ Run to execute the DAG in WebAssembly.</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0">
+              <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); cursor: pointer">
+                <input id="cacheToggle" type="checkbox" checked style="height: auto" />
+                Cache (<span id="cacheCount">0</span>)
+              </label>
+              <button id="traceBtn" class="ghost" type="button" disabled style="height: 26px; padding: 0 8px; font-size: 11.5px">
+                Trace JSON
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <aside id="inspectorPanel" class="inspector" aria-label="Step inspector"></aside>
+      </div>
+    </div>
 
     <script type="module">
       import { Dagobert, WorkerPool } from "./dagobert.js";
       import { serveWorkerPort } from "./web-worker.js";
 
-      const PRESETS = {
-        portable: `name: portable-wasm-pipeline
-nodes:
-  - id: profile
-    type: template
-    with:
-      template: '{"project":"{{vars.project}}","mode":"{{vars.mode}}"}'
-      vars:
-        project: Dagobert
-        mode: zero-hop-wasm
-  - id: stats
-    type: template
-    with:
-      template: '{"hops":0,"deterministic":true}'
-  - id: merged
-    type: json
-    depends_on: [profile, stats]
-    with:
-      merge: true
-  - id: checked
-    type: guard
-    depends_on: [merged]
-    with:
-      format: json_object
-      contains: '"zero-hop-wasm"'
-  - id: title
-    type: json
-    depends_on: [checked]
-    with:
-      from: checked
-      pointer: /project
-  - id: summary
-    type: template
-    depends_on: [title, checked]
-    with:
-      template: "{{title}} validated: {{checked}}"`,
+      const STEP_CATALOG = [
+        { group: "Data", type: "template", color: "var(--cat-data)", desc: "Prompt or text template" },
+        { group: "Data", type: "chunk", color: "var(--cat-data)", desc: "Split Markdown or text" },
+        { group: "Data", type: "extract", color: "var(--cat-data)", desc: "Pull JSON or code block" },
+        { group: "Data", type: "map", color: "var(--cat-data)", desc: "Filter & project array" },
+        { group: "Data", type: "json", color: "var(--cat-data)", desc: "JSON pointer or merge" },
+        { group: "Flow & Guard", type: "switch", color: "var(--cat-flow)", desc: "Branch by value" },
+        { group: "Flow & Guard", type: "coalesce", color: "var(--cat-flow)", desc: "First active branch" },
+        { group: "Flow & Guard", type: "aggregate", color: "var(--cat-flow)", desc: "Merge, vote or stats" },
+        { group: "Flow & Guard", type: "guard", color: "var(--cat-flow)", desc: "Schema & policy check" },
+        { group: "AI & IO", type: "rank", color: "var(--cat-ai)", desc: "BM25 or vector top-K" },
+        { group: "AI & IO", type: "llm", color: "var(--cat-ai)", desc: "Streaming LLM call" },
+        { group: "AI & IO", type: "embed", color: "var(--cat-ai)", desc: "Vector embeddings" },
+        { group: "AI & IO", type: "http", color: "var(--cat-ai)", desc: "HTTP request" },
+      ];
 
-        hybrid: `name: hybrid-browser-worker
-nodes:
-  - id: prompt
-    type: template
-    with:
-      template: "Explain {{vars.topic}} in one crisp sentence."
-      vars:
-        topic: sans-IO Zig WASM DAG orchestration
-  - id: draft
-    type: mock_llm
-    depends_on: [prompt]
-    with:
-      model: browser-worker-sim
-  - id: verify
-    type: guard
-    depends_on: [draft]
-    with:
-      not_empty: true
-      contains: "WASM"`,
+      const TYPE_COLOR = Object.fromEntries(STEP_CATALOG.map((s) => [s.type, s.color]));
 
-        resilient: `name: resilient-retry-demo
-nodes:
-  - id: prompt
-    type: template
-    with:
-      template: "Generate structured summary"
-  - id: call
-    type: flaky_llm
-    depends_on: [prompt]
-    timeout_ms: 2500
-    retry:
-      max_attempts: 3
-      backoff_ms: 150
-      max_backoff_ms: 600
-    with:
-      model: browser-flaky-sim
-  - id: verify
-    type: guard
-    depends_on: [call]
-    with:
-      not_empty: true
-      format: json_object`,
-
-        remote: `name: remote-native-worker
-nodes:
-  - id: prepare
-    type: template
-    with:
-      template: "https://example.com"
-  - id: fetch
-    type: http
-    depends_on: [prepare]
-    with:
-      url: "{{prepare}}"
-      method: GET
-  - id: check
-    type: guard
-    depends_on: [fetch]
-    with:
-      not_empty: true`,
-
-        router: `name: parameterized-conditional-router
-inputs:
-  query:
-    type: string
-    required: true
-    description: Request to route
-  tier:
-    type: string
-    default: fast
-    description: Branch selector ("fast" or "deep")
-  limit:
-    type: integer
-    default: 3
-nodes:
-  - id: fast_branch
-    type: template
-    when:
-      input: tier
-      equals: fast
-    with:
-      template: '{"route":"fast","limit":{{inputs.limit}},"answer":"Zero-hop WASM handled: {{inputs.query}}"}'
-  - id: deep_branch
-    type: mock_llm
-    when:
-      input: tier
-      equals: deep
-    with:
-      model: browser-worker-sim
-  - id: converged
-    type: coalesce
-    depends_on: [deep_branch, fast_branch]
-    join: any
-    with:
-      prefer: [deep_branch, fast_branch]
-      format: json
-  - id: verify
-    type: guard
-    depends_on: [converged]
-    with:
-      not_empty: true
-      format: json_object`,
-
-        hybrid_chunk_rag: `name: hybrid-chunk-rag
-budget:
-  max_input_tokens: 4000
-  max_output_tokens: 1500
-  max_total_tokens: 5000
-inputs:
-  query:
-    type: string
-    required: true
-  audience:
-    type: string
-    default: engineer
-  mode:
-    type: string
-    default: offline
-nodes:
-  - id: persona
-    type: switch
-    cache: true
-    with:
-      on: "{{inputs.audience}}"
-      cases:
-        engineer: "Focus on sans-I/O Zig state transitions, UTF-8 chunk spans, and zero-hop WASM parity."
-        executive: "Highlight deterministic token cost ceilings, memoized cache savings, and CI eval gates."
-      default: "Answer concisely using only the retrieved knowledge base chunks."
-  - id: kb_doc
-    type: template
-    cache: true
-    with:
-      template: |
-        # Architecture
-        ## Token Budgets
-        Workflow budget blocks enforce max_input_tokens, max_output_tokens, and max_total_tokens inside Scheduler.zig. When cumulative usage exceeds any ceiling, pending dispatches halt and cached hits add zero tokens.
-
-        ## Document Chunking
-        The portable chunk executor splits UTF-8 text via fixed, sentences, paragraphs, or heading-aware markdown strategies while preserving hierarchical heading paths and fenced code blocks.
-
-        ## Multi-Branch Aggregation
-        The aggregate executor merges parallel branches with flatten and dedupe_pointer, summarizes scores via stats, or resolves ensemble consensus with deterministic majority vote.
-  - id: chunks
-    type: chunk
-    cache: true
-    depends_on: [kb_doc]
-    with:
-      from: kb_doc
-      strategy: markdown
-      max_chars: 280
-      id_prefix: sec
-  - id: bm25_hits
-    type: rank
-    cache: true
-    depends_on: [chunks]
-    with:
-      metric: bm25
-      query: "{{inputs.query}}"
-      candidates_from: chunks
-      top_k: 2
-      output_format: results
-  - id: jaccard_hits
-    type: rank
-    cache: true
-    depends_on: [chunks]
-    with:
-      metric: jaccard
-      query: "{{inputs.query}}"
-      candidates_from: chunks
-      top_k: 2
-      output_format: results
-  - id: merged_hits
-    type: aggregate
-    cache: true
-    depends_on: [bm25_hits, jaccard_hits]
-    with:
-      op: flatten
-      sources: [bm25_hits, jaccard_hits]
-      dedupe_pointer: /id
-  - id: score_stats
-    type: aggregate
-    cache: true
-    depends_on: [merged_hits]
-    with:
-      op: stats
-      from: merged_hits
-      value_pointer: /score
-  - id: confident_hits
-    type: json
-    cache: true
-    depends_on: [merged_hits, score_stats]
-    when:
-      node: score_stats
-      pointer: /max
-      gte: 0.05
-    with:
-      from: merged_hits
-  - id: top_chunk_json
-    type: json
-    cache: true
-    depends_on: [confident_hits]
-    with:
-      from: confident_hits
-      pointer: /0/text
-      raw: false
-  - id: hit_count
-    type: json
-    cache: true
-    depends_on: [score_stats]
-    with:
-      from: score_stats
-      pointer: /count
-  - id: offline_synth
-    type: template
-    cache: true
-    depends_on: [persona, confident_hits, top_chunk_json, hit_count]
-    when:
-      input: mode
-      equals: offline
-    with:
-      template: '{"status":"grounded","mode":"offline","answer":{{top_chunk_json}},"confidence":0.88,"citations":{{hit_count}}}'
-  - id: llm_synth
-    type: mock_llm
-    cache: true
-    depends_on: [persona, confident_hits]
-    when:
-      input: mode
-      equals: llm
-    with:
-      model: browser-rag-json
-      prompt: "Answer {{inputs.query}} from {{confident_hits}}"
-  - id: low_score_fallback
-    type: template
-    cache: true
-    depends_on: [persona, score_stats]
-    when:
-      node: score_stats
-      pointer: /max
-      lt: 0.05
-    with:
-      template: '{"status":"fallback","mode":"fallback","answer":"No knowledge base section met the retrieval confidence threshold.","confidence":0.0,"citations":0}'
-  - id: selected_answer
-    type: coalesce
-    depends_on: [llm_synth, offline_synth, low_score_fallback]
-    join: any
-    with:
-      prefer: [llm_synth, offline_synth, low_score_fallback]
-      require_non_empty: true
-  - id: verified_answer
-    type: guard
-    depends_on: [selected_answer]
-    with:
-      from: selected_answer
-      schema:
-        type: object
-        required: [status, mode, answer, confidence, citations]
-        additionalProperties: false
-        properties:
-          status:
-            type: string
-            enum: [grounded, fallback]
-          mode:
-            type: string
-            enum: [offline, llm, fallback]
-          answer:
-            type: string
-            minLength: 12
-          confidence:
-            type: number
-            minimum: 0.0
-            maximum: 1.0
-          citations:
-            type: integer
-            minimum: 0
-outputs:
-  status:
-    node: verified_answer
-    pointer: /status
-  answer:
-    node: verified_answer
-    pointer: /answer
-  confidence:
-    node: verified_answer
-    pointer: /confidence
-  top_chunk_id:
-    node: merged_hits
-    pointer: /0/id
-    default: none
-  unique_hits:
-    node: score_stats
-    pointer: /count
-  max_score:
-    node: score_stats
-    pointer: /max`,
-
-        semantic_rag: `name: browser-semantic-rag
-inputs:
-  query:
-    type: string
-    required: true
-  audience:
-    type: string
-    default: engineer
-  mode:
-    type: string
-    default: lexical
-nodes:
-  - id: persona
-    type: switch
-    cache: true
-    with:
-      on: "{{inputs.audience}}"
-      cases:
-        engineer: "Focus on sans-I/O Zig scheduling, ThreadSanitizer safety, and zero-hop WASM execution."
-        executive: "Highlight deterministic reliability and token savings from SHA-256 node memoization."
-      default: "Provide a concise answer grounded in retrieved documents."
-  - id: lexical_hits
-    type: rank
-    cache: true
-    when:
-      input: mode
-      equals: lexical
-    with:
-      metric: bm25
-      query: "{{inputs.query}}"
-      top_k: 2
-      output_format: results
-      candidates:
-        - id: doc-scheduler
-          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving retries, when predicates, join:any, and SHA-256 memoization."
-        - id: doc-wasm
-          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch zero-hop in WebAssembly memory."
-        - id: doc-plan
-          text: "dagobert plan computes parallel execution waves and statically predicts run, cached, seeded, and skip_condition actions."
-  - id: query_vec
-    type: mock_embed
-    cache: true
-    when:
-      input: mode
-      equals: vector
-    with:
-      model: browser-embed-sim
-  - id: vector_hits
-    type: rank
-    cache: true
-    depends_on: [query_vec]
-    when:
-      input: mode
-      equals: vector
-    with:
-      metric: cosine
-      query_from: query_vec
-      top_k: 2
-      output_format: results
-      candidates:
-        - id: doc-scheduler
-          vector: [0.65, 0.55, 0.40, 0.33]
-          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving retries, when predicates, join:any, and SHA-256 memoization."
-        - id: doc-wasm
-          vector: [0.91, 0.32, 0.18, 0.19]
-          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch zero-hop in WebAssembly memory."
-        - id: doc-plan
-          vector: [0.42, 0.78, 0.25, 0.39]
-          text: "dagobert plan computes parallel execution waves and statically predicts run, cached, seeded, and skip_condition actions."
-  - id: context
-    type: coalesce
-    depends_on: [vector_hits, lexical_hits]
-    join: any
-    with:
-      prefer: [vector_hits, lexical_hits]
-  - id: synthesize
-    type: mock_llm
-    cache: true
-    depends_on: [persona, context]
-    with:
-      model: browser-worker-sim
-outputs:
-  top_doc_id:
-    node: context
-    pointer: /0/id
-  top_doc_text:
-    node: context
-    pointer: /0/item/text
-  guidance: persona
-  answer: synthesize`,
-
-        resilient_extract_map: `name: resilient-extract-map
-budget:
-  max_input_tokens: 4000
-  max_output_tokens: 1500
-  max_total_tokens: 5000
-  max_duration_ms: 10000
-inputs:
-  incident:
-    type: string
-    required: true
-  mode:
-    type: string
-    default: offline
-nodes:
-  - id: offline_notes
-    type: template
-    cache: true
-    when:
-      input: mode
-      equals: offline
-    with:
-      template: |
-        Conversational triage notes for incident: {{inputs.incident}}
-
-        \`\`\`json
-        {
-          "source": "offline-notes",
-          "actions": [
-            {"id": "ACT-101", "service": "svc-scheduler", "priority": 2, "owner": "core", "summary": "Verify max_duration_ms deadline timer cancellation"},
-            {"id": "ACT-102", "service": "svc-cache", "priority": 1, "owner": "storage", "summary": "Ensure fallback_used outputs bypass SHA-256 Cache.put"},
-            {"id": "ACT-103", "service": "docs-portal", "priority": 4, "owner": "docs", "summary": "Refresh architecture overview"}
-          ]
-        }
-        \`\`\`
-
-        \`\`\`sh
-        ./bin/dagobert eval examples/resilient-extract-map.eval.yaml
-        \`\`\`
-  - id: llm_triage
-    type: mock_llm
-    cache: true
-    when:
-      input: mode
-      equals: llm
-    timeout_ms: 4000
-    retry:
-      max_attempts: 2
-      backoff_ms: 120
-      max_backoff_ms: 500
-    on_error:
-      policy: fallback
-      fallback: |
-        Primary LLM unavailable after retries; emitting emergency fallback runbook:
-
-        \`\`\`json
-        {
-          "source": "emergency-fallback",
-          "actions": [
-            {"id": "FB-900", "service": "svc-oncall", "priority": 1, "owner": "sre", "summary": "Page primary on-call and inspect upstream LLM provider health"}
-          ]
-        }
-        \`\`\`
-
-        \`\`\`sh
-        ./bin/dagobert validate examples/resilient-extract-map.yaml
-        \`\`\`
-    with:
-      model: browser-triage-prose
-      prompt: "Triage incident: {{inputs.incident}}"
-  - id: raw_triage
-    type: coalesce
-    depends_on: [llm_triage, offline_notes]
-    join: any
-    with:
-      prefer: [llm_triage, offline_notes]
-      require_non_empty: true
-  - id: extracted_payload
-    type: extract
-    cache: true
-    depends_on: [raw_triage]
-    with:
-      from: raw_triage
-      mode: json
-  - id: runbook_script
-    type: extract
-    cache: true
-    depends_on: [raw_triage]
-    with:
-      from: raw_triage
-      mode: fenced
-      language: sh
-      required: false
-      default: ""
-  - id: verified_payload
-    type: guard
-    cache: true
-    depends_on: [extracted_payload]
-    with:
-      from: extracted_payload
-      schema:
-        type: object
-        required: [source, actions]
-        additionalProperties: false
-        properties:
-          source:
-            type: string
-            enum: [offline-notes, llm-primary, emergency-fallback]
-          actions:
-            type: array
-            items:
-              type: object
-              required: [id, service, priority, owner, summary]
-              additionalProperties: false
-              properties:
-                id: { type: string, minLength: 3 }
-                service: { type: string, minLength: 2 }
-                priority: { type: integer, minimum: 1, maximum: 5 }
-                owner: { type: string, minLength: 2 }
-                summary: { type: string, minLength: 8 }
-  - id: urgent_svc_actions
-    type: map
-    cache: true
-    depends_on: [verified_payload]
-    with:
-      from: verified_payload
-      pointer: /actions
-      where:
-        - pointer: /priority
-          lte: 2
-        - pointer: /service
-          starts_with: "svc-"
-      sort_by:
-        pointer: /priority
-        order: asc
-      limit: 5
-      select:
-        id: /id
-        service: /service
-        priority: /priority
-        summary: /summary
-  - id: formatted_actions
-    type: map
-    cache: true
-    depends_on: [urgent_svc_actions]
-    when:
-      node: urgent_svc_actions
-      is_empty: false
-    with:
-      from: urgent_svc_actions
-      template: "- [P{{item.priority}}] {{item.id}} ({{item.service}}): {{item.summary}}"
-      join_separator: "\\n"
-  - id: no_urgent_actions
-    type: template
-    cache: true
-    depends_on: [urgent_svc_actions]
-    when:
-      node: urgent_svc_actions
-      is_empty: true
-    with:
-      template: "No urgent svc-* actions required."
-  - id: action_digest
-    type: coalesce
-    depends_on: [formatted_actions, no_urgent_actions]
-    join: any
-    with:
-      prefer: [formatted_actions, no_urgent_actions]
-      require_non_empty: true
-  - id: verified_runbook
-    type: template
-    cache: true
-    depends_on: [runbook_script]
-    when:
-      node: runbook_script
-      ends_with: ".yaml"
-    with:
-      template: "{{runbook_script}}"
-  - id: action_stats
-    type: aggregate
-    cache: true
-    depends_on: [urgent_svc_actions]
-    when:
-      node: urgent_svc_actions
-      is_empty: false
-    with:
-      op: stats
-      from: urgent_svc_actions
-      value_pointer: /priority
-outputs:
-  source:
-    node: verified_payload
-    pointer: /source
-  top_action_id:
-    node: urgent_svc_actions
-    pointer: /0/id
-    default: none
-  urgent_count:
-    node: action_stats
-    pointer: /count
-    default: "0"
-  digest: action_digest
-  runbook:
-    node: verified_runbook
-    default: none`,
-      };
-
-      const PRESET_INPUTS = {
-        resilient_extract_map: JSON.stringify(
-          { incident: "Tail latency spike across scheduler and cache workers (set mode='llm' or include 'OUTAGE' to test fallback)", mode: "offline" },
-          null,
-          2,
-        ),
-        hybrid_chunk_rag: JSON.stringify(
-          { query: "How do token budgets halt pending dispatches?", audience: "engineer", mode: "offline" },
-          null,
-          2,
-        ),
-        semantic_rag: JSON.stringify(
-          { query: "How does zero-hop WebAssembly execution work?", audience: "engineer", mode: "lexical" },
-          null,
-          2,
-        ),
-        portable: "{}",
-        router: JSON.stringify({ query: "Verify conditional WASM routing", tier: "fast", limit: 5 }, null, 2),
-        hybrid: "{}",
-        resilient: "{}",
-        remote: "{}",
-      };
-
-      const PRESET_EVALS = {
-        resilient_extract_map: `name: resilient-extract-map-suite
-description: Matrix regression suite for on_error fallbacks, max_duration_ms deadlines, and extract/map pipelines
-defaults:
-  inputs:
-    incident: "Elevated tail latency across scheduler and cache workers"
-    mode: llm
-  expect:
-    succeeded: true
-    budget_exceeded: false
-    max_duration_ms: 5000
-    fallbacks_used: 0
-cases:
-  - name: offline-fenced-extract-and-map
-    inputs:
-      mode: offline
-    expect:
-      max_total_tokens: 0
-      node_status:
-        offline_notes: succeeded
-        llm_triage: skipped
-        formatted_actions: succeeded
-      outputs:
-        source: offline-notes
-        top_action_id: ACT-102
-        urgent_count: 2
-        digest:
-          starts_with: "- [P1] ACT-102 (svc-cache):"
-        runbook:
-          ends_with: "resilient-extract-map.eval.yaml"
-  - name: matrix-llm-prose-sweep
-    matrix:
-      service: [svc-auth, svc-gateway]
-      priority: [1, 2]
-    mocks:
-      llm_triage:
-        duration_ms: 420
-        usage:
-          model: gpt-4o-mini
-          input_tokens: 180
-          output_tokens: 65
-        output: |
-          Sure — here is the structured incident triage for {{matrix.service}}:
-          {"source":"llm-primary","actions":[{"id":"MAT-01","service":"{{matrix.service}}","priority":{{matrix.priority}},"owner":"platform","summary":"Mitigate tail latency on {{matrix.service}}"},{"id":"MAT-02","service":"ui-portal","priority":4,"owner":"web","summary":"Low priority cosmetic notice"}]}
-    expect:
-      max_total_tokens: 300
-      max_duration_ms: 1000
-      node_fallback:
-        llm_triage: false
-      outputs:
-        source: llm-primary
-        top_action_id: MAT-01
-        urgent_count: 1
-        digest:
-          starts_with: "- [P{{matrix.priority}}] MAT-01 ({{matrix.service}}):"
-  - name: primary-llm-outage-recovers-via-fallback
-    mocks:
-      llm_triage:
-        failure: "503 upstream provider unavailable"
-        duration_ms: 350
-    expect:
-      fallbacks_used: 1
-      max_duration_ms: 1500
-      node_fallback:
-        llm_triage: true
-        extracted_payload: false
-      outputs:
-        source: emergency-fallback
-        top_action_id: FB-900
-        digest:
-          starts_with: "- [P1] FB-900 (svc-oncall):"
-  - name: deadline-exceeded-halts-without-fallback
-    mocks:
-      llm_triage:
-        failure: "upstream hung beyond deadline"
-        duration_ms: 6000
-    expect:
-      succeeded: false
-      budget_exceeded: "max_duration_ms"
-      max_duration_ms: 15000
-      fallbacks_used: 0
-      node_status:
-        llm_triage: failed
-        extracted_payload: skipped
-      node_fallback:
-        llm_triage: false`,
-        hybrid_chunk_rag: `name: hybrid-chunk-rag-suite
-description: Offline regression suite for hybrid chunked-RAG, token budgets, and schema guards
+      const PRESET_WORKFLOWS = {
+        rag: () => ({
+          name: "chunked-rag",
+          budget: { max_input_tokens: 4000, max_output_tokens: 1500, max_total_tokens: 5000 },
+          inputs: {
+            query: { type: "string", required: true },
+          },
+          inputValues: { query: "How do token budgets protect DAG runs?" },
+          nodes: [
+            {
+              id: "chunks",
+              type: "chunk",
+              cache: true,
+              depends_on: [],
+              with: {
+                strategy: "markdown",
+                max_chars: 260,
+                id_prefix: "sec",
+                text: "# Architecture\n## Token Budgets\nWorkflow budget ceilings halt pending dispatches when cumulative tokens exceed limits while cache hits cost zero tokens.\n\n## Chunking & Hybrid Rank\nHeading-aware Markdown chunks feed parallel BM25 and Jaccard rankers before deduplicated fusion.",
+              },
+            },
+            {
+              id: "bm25_hits",
+              type: "rank",
+              cache: true,
+              depends_on: ["chunks"],
+              with: { metric: "bm25", query: "{{inputs.query}}", candidates_from: "chunks", top_k: 2, output_format: "results" },
+            },
+            {
+              id: "jaccard_hits",
+              type: "rank",
+              cache: true,
+              depends_on: ["chunks"],
+              with: { metric: "jaccard", query: "{{inputs.query}}", candidates_from: "chunks", top_k: 2, output_format: "results" },
+            },
+            {
+              id: "merged_hits",
+              type: "aggregate",
+              cache: true,
+              depends_on: ["bm25_hits", "jaccard_hits"],
+              with: { op: "flatten", sources: ["bm25_hits", "jaccard_hits"], dedupe_pointer: "/id" },
+            },
+            {
+              id: "synthesize",
+              type: "llm",
+              cache: true,
+              depends_on: ["merged_hits"],
+              retry: { max_attempts: 2, backoff_ms: 150 },
+              with: {
+                provider: "openai",
+                model: "gpt-4o-mini",
+                api_key_env: "OPENAI_API_KEY",
+                prompt: "Answer '{{inputs.query}}' as JSON {status, answer, citations} using {{merged_hits}}",
+              },
+            },
+            {
+              id: "verified",
+              type: "guard",
+              depends_on: ["synthesize"],
+              with: {
+                from: "synthesize",
+                forbid: ["sk-"],
+                schema: {
+                  type: "object",
+                  required: ["status", "answer", "citations"],
+                  properties: {
+                    status: { type: "string" },
+                    answer: { type: "string", minLength: 8 },
+                    citations: { type: "integer", minimum: 1 },
+                  },
+                },
+              },
+            },
+          ],
+          outputs: {
+            status: { node: "verified", pointer: "/status" },
+            top_chunk: { node: "merged_hits", pointer: "/0/id" },
+            answer: { node: "verified", pointer: "/answer" },
+          },
+          evalSuite: `name: chunked-rag-evals
 share_cache: true
 cases:
-  - name: high-confidence-llm-synthesis
+  - name: grounded-budget-query
     inputs:
-      query: "How do token budgets halt pending dispatches?"
-      audience: executive
-      mode: llm
+      query: "How do token budgets protect DAG runs?"
     mocks:
-      llm_synth:
+      synthesize:
         output:
           status: grounded
-          mode: llm
-          answer: "Token budgets enforce max_input_tokens, max_output_tokens, and max_total_tokens in Scheduler.zig and halt pending dispatches when exceeded."
-          confidence: 0.94
+          answer: "Token budgets halt pending dispatches once ceilings are reached."
           citations: 2
         usage:
           model: gpt-4o-mini
-          input_tokens: 240
-          output_tokens: 55
+          input_tokens: 160
+          output_tokens: 32
     expect:
       succeeded: true
-      budget_exceeded: false
-      max_total_tokens: 350
-      node_status:
-        confident_hits: succeeded
-        llm_synth: succeeded
-        offline_synth: skipped
-        low_score_fallback: skipped
-        verified_answer: succeeded
+      max_total_tokens: 250
       outputs:
         status: grounded
-        top_chunk_id: sec-1
-        confidence:
-          gte: 0.9
-        max_score:
-          gte: 0.05
-        answer:
-          contains: "Scheduler.zig"
-  - name: memoized-llm-cache-reuse
+        top_chunk: sec-1
+  - name: shared-cache-zero-tokens
     inputs:
-      query: "How do token budgets halt pending dispatches?"
-      audience: executive
-      mode: llm
+      query: "How do token budgets protect DAG runs?"
     mocks:
-      llm_synth:
-        failure: "must not execute when satisfied from shared SHA-256 cache"
-    expect:
-      succeeded: true
-      budget_exceeded: false
-      max_total_tokens: 0
-      node_status:
-        llm_synth: succeeded
-        verified_answer: succeeded
-      outputs:
-        status: grounded
-        confidence:
-          gte: 0.9
-  - name: offline-hybrid-dedupe-and-schema-guard
-    inputs:
-      query: "deduplicate parallel branches with flatten and dedupe_pointer"
-      audience: engineer
-      mode: offline
+      synthesize:
+        failure: "should hit SHA-256 cache"
     expect:
       succeeded: true
       max_total_tokens: 0
-      node_status:
-        offline_synth: succeeded
-        llm_synth: skipped
-        verified_answer: succeeded
       outputs:
-        status: grounded
-        top_chunk_id: sec-3
-        unique_hits:
-          gte: 2
-  - name: low-score-numeric-when-fallback
-    inputs:
-      query: "zzzz_nonexistent_submarine_xylophone"
-      audience: operator
-      mode: llm
-    expect:
-      succeeded: true
-      max_total_tokens: 0
-      node_status:
-        confident_hits: skipped
-        llm_synth: skipped
-        low_score_fallback: succeeded
-        verified_answer: succeeded
-      outputs:
-        status: fallback
-        confidence:
-          lt: 0.05
-        max_score:
-          lt: 0.05`,
-        semantic_rag: `name: semantic-rag-suite
-share_cache: true
+        status: grounded`,
+        }),
+
+        triage: () => ({
+          name: "incident-triage",
+          budget: { max_total_tokens: 4000, max_duration_ms: 5000 },
+          inputs: {
+            incident: { type: "string", required: true },
+          },
+          inputValues: { incident: "Elevated tail latency on edge cache workers" },
+          nodes: [
+            {
+              id: "triage_llm",
+              type: "llm",
+              depends_on: [],
+              retry: { max_attempts: 2, backoff_ms: 120 },
+              on_error: {
+                policy: "fallback",
+                fallback: '{"source":"fallback","actions":[{"id":"FB-1","priority":1,"summary":"Page on-call SRE"}]}',
+              },
+              with: {
+                provider: "openai",
+                model: "triage-prose",
+                api_key_env: "OPENAI_API_KEY",
+                prompt: "Triage incident: {{inputs.incident}}",
+              },
+            },
+            {
+              id: "extracted",
+              type: "extract",
+              depends_on: ["triage_llm"],
+              with: { from: "triage_llm", mode: "json" },
+            },
+            {
+              id: "urgent",
+              type: "map",
+              depends_on: ["extracted"],
+              with: {
+                from: "extracted",
+                pointer: "/actions",
+                where: [{ pointer: "/priority", lte: 2 }],
+                sort_by: { pointer: "/priority", order: "asc" },
+              },
+            },
+            {
+              id: "digest",
+              type: "map",
+              depends_on: ["urgent"],
+              with: {
+                from: "urgent",
+                template: "[P{{item.priority}}] {{item.id}}: {{item.summary}}",
+                join_separator: " | ",
+              },
+            },
+          ],
+          outputs: {
+            source: { node: "extracted", pointer: "/source" },
+            top_action: { node: "urgent", pointer: "/0/id", default: "none" },
+            digest: { node: "digest" },
+          },
+          evalSuite: `name: triage-fallback-evals
 cases:
-  - name: lexical-retrieval
+  - name: extracts-json-from-llm-prose
     inputs:
-      query: "zero-hop WebAssembly execution"
-      audience: engineer
-      mode: lexical
+      incident: "Cache spike"
     mocks:
-      synthesize: "Grounded answer on zero-hop WASM."
+      triage_llm: |
+        Triage summary:
+        {"source":"llm-primary","actions":[{"id":"ACT-1","priority":1,"summary":"Drain worker"},{"id":"ACT-2","priority":4,"summary":"Ignore"}]}
     expect:
       succeeded: true
+      fallbacks_used: 0
       outputs:
-        top_doc_id: doc-wasm
-        answer:
-          contains: "zero-hop WASM"`,
-        portable: `name: portable-wasm-suite
-cases:
-  - name: zero-hop-merge
+        source: llm-primary
+        top_action: ACT-1
+  - name: recovers-on-provider-outage
+    inputs:
+      incident: "OUTAGE"
+    mocks:
+      triage_llm:
+        failure: "503 unavailable"
     expect:
       succeeded: true
-      node_status:
-        summary: succeeded`,
-        router: `name: router-suite
+      fallbacks_used: 1
+      outputs:
+        source: fallback
+        top_action: FB-1`,
+        }),
+
+        router: () => ({
+          name: "conditional-router",
+          inputs: {
+            query: { type: "string", required: true },
+            tier: { type: "string", default: "fast" },
+          },
+          inputValues: { query: "Route low-latency request", tier: "fast" },
+          nodes: [
+            {
+              id: "fast_path",
+              type: "template",
+              depends_on: [],
+              when: { input: "tier", equals: "fast" },
+              with: { template: '{"route":"fast","answer":"Handled in WASM: {{inputs.query}}"}' },
+            },
+            {
+              id: "deep_path",
+              type: "llm",
+              depends_on: [],
+              when: { input: "tier", equals: "deep" },
+              with: { provider: "openai", model: "gpt-4o-mini", prompt: "{{inputs.query}}" },
+            },
+            {
+              id: "selected",
+              type: "coalesce",
+              depends_on: ["fast_path", "deep_path"],
+              join: "any",
+              with: { prefer: ["deep_path", "fast_path"], require_non_empty: true },
+            },
+            {
+              id: "checked",
+              type: "guard",
+              depends_on: ["selected"],
+              with: { from: "selected", format: "json_object" },
+            },
+          ],
+          outputs: {
+            route: { node: "checked", pointer: "/route" },
+            answer: { node: "checked", pointer: "/answer" },
+          },
+          evalSuite: `name: router-evals
 cases:
-  - name: fast-branch
+  - name: routes-fast-tier-zero-hop
     inputs:
-      query: "Route offline"
+      query: "ping"
       tier: fast
-      limit: 4
-    expect:
-      succeeded: true
-      node_status:
-        fast_branch: succeeded
-        deep_branch: skipped
-        verify: succeeded`,
-        hybrid: `name: hybrid-worker-suite
-cases:
-  - name: mocked-draft
     mocks:
-      draft: "WASM runs portable nodes with zero IPC."
+      deep_path: "unused"
     expect:
       succeeded: true
       node_status:
-        verify: succeeded`,
-        resilient: `name: resilient-suite
+        fast_path: succeeded
+        deep_path: skipped
+      outputs:
+        route: fast`,
+        }),
+
+        portable: () => ({
+          name: "portable-pipeline",
+          inputs: {},
+          inputValues: {},
+          nodes: [
+            {
+              id: "profile",
+              type: "template",
+              depends_on: [],
+              with: { template: '{"project":"Dagobert","mode":"zero-hop-wasm"}' },
+            },
+            {
+              id: "metrics",
+              type: "template",
+              depends_on: [],
+              with: { template: '{"hops":0,"deterministic":true}' },
+            },
+            {
+              id: "merged",
+              type: "json",
+              depends_on: ["profile", "metrics"],
+              with: { merge: true },
+            },
+            {
+              id: "verified",
+              type: "guard",
+              depends_on: ["merged"],
+              with: { from: "merged", format: "json_object", contains: '"zero-hop-wasm"' },
+            },
+          ],
+          outputs: {
+            project: { node: "verified", pointer: "/project" },
+            payload: { node: "verified" },
+          },
+          evalSuite: `name: portable-evals
 cases:
-  - name: mocked-recovery
-    mocks:
-      call:
-        output:
-          status: recovered
+  - name: merges-and-guards-in-wasm
     expect:
       succeeded: true
-      node_status:
-        verify: succeeded`,
-        remote: `name: remote-http-suite
-cases:
-  - name: mocked-http
-    mocks:
-      fetch: "<html>ok</html>"
-    expect:
-      succeeded: true
-      node_status:
-        check: succeeded`,
+      outputs:
+        project: Dagobert`,
+        }),
       };
 
-      const wasmStatus = document.getElementById("wasmStatus");
-      const presetSelect = document.getElementById("presetSelect");
-      const yamlInput = document.getElementById("yamlInput");
-      const inputsJson = document.getElementById("inputsJson");
-      const validateBtn = document.getElementById("validateBtn");
-      const planBtn = document.getElementById("planBtn");
-      const runBtn = document.getElementById("runBtn");
-      const resumeBtn = document.getElementById("resumeBtn");
-      const cancelBtn = document.getElementById("cancelBtn");
-      const cacheToggle = document.getElementById("cacheToggle");
-      const cacheStatus = document.getElementById("cacheStatus");
-      const budgetPill = document.getElementById("budgetPill");
-      const budgetBanner = document.getElementById("budgetBanner");
-      const clearCacheBtn = document.getElementById("clearCacheBtn");
-      const downloadTraceBtn = document.getElementById("downloadTraceBtn");
-      const evalFilterInput = document.getElementById("evalFilterInput");
-      const evalFormatSelect = document.getElementById("evalFormatSelect");
-      const runEvalBtn = document.getElementById("runEvalBtn");
-      const evalSummaryPill = document.getElementById("evalSummaryPill");
-      const evalInput = document.getElementById("evalInput");
-      const evalCasesBox = document.getElementById("evalCasesBox");
-      const evalReportBox = document.getElementById("evalReportBox");
-      const connectWsBtn = document.getElementById("connectWsBtn");
-      const wsUrl = document.getElementById("wsUrl");
-      const wsToken = document.getElementById("wsToken");
-      const capsInfo = document.getElementById("capsInfo");
-      const dagPlan = document.getElementById("dagPlan");
-      const planFormatSelect = document.getElementById("planFormatSelect");
-      const planBox = document.getElementById("planBox");
-      const graphFormatSelect = document.getElementById("graphFormatSelect");
-      const graphBox = document.getElementById("graphBox");
-      const outputsBox = document.getElementById("outputsBox");
-      const streamLog = document.getElementById("streamLog");
-      const reportBox = document.getElementById("reportBox");
-
-      yamlInput.value = PRESETS[presetSelect.value];
-      inputsJson.value = PRESET_INPUTS[presetSelect.value];
-      evalInput.value = PRESET_EVALS[presetSelect.value];
-
-      function parseInputsEditor() {
-        const raw = inputsJson.value.trim();
-        if (!raw) return {};
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Workflow Inputs must be a JSON object");
+      function defaultWithFor(type, upstreamId) {
+        const src = upstreamId || "";
+        switch (type) {
+          case "template":
+            return { template: src ? `Processed: {{${src}}}` : '{"hello":"dagobert"}' };
+          case "chunk":
+            return src
+              ? { from: src, strategy: "paragraphs", max_chars: 280 }
+              : { strategy: "markdown", max_chars: 280, text: "# Notes\nSplit text into chunks inside WASM." };
+          case "extract":
+            return src ? { from: src, mode: "json" } : { text: 'Result: {"ok":true}', mode: "json" };
+          case "map":
+            return src ? { from: src, limit: 5 } : { items: ["alpha", "beta"], limit: 5 };
+          case "json":
+            return src ? { from: src, pointer: "" } : { merge: true };
+          case "switch":
+            return src
+              ? { from: src, cases: { ok: "matched" }, default: "fallback" }
+              : { on: "fast", cases: { fast: "zero-hop" }, default: "worker" };
+          case "coalesce":
+            return src ? { prefer: [src], require_non_empty: true } : { default: "fallback", require_non_empty: true };
+          case "aggregate":
+            return src ? { op: "collect", sources: [src] } : { op: "collect" };
+          case "guard":
+            return src ? { from: src, not_empty: true } : { not_empty: true };
+          case "rank":
+            return src
+              ? { metric: "bm25", query: "token budgets", candidates_from: src, top_k: 2 }
+              : { metric: "bm25", query: "token budgets", candidates: [{ id: "c1", text: "Token budgets bound cost" }], top_k: 1 };
+          case "llm":
+            return {
+              provider: "openai",
+              model: "gpt-4o-mini",
+              api_key_env: "OPENAI_API_KEY",
+              prompt: src ? `Summarize {{${src}}}` : "Return JSON {status, answer}",
+            };
+          case "embed":
+            return { model: "text-embedding-3-small", api_key_env: "OPENAI_API_KEY", input: src ? `{{${src}}}` : "dagobert" };
+          case "http":
+            return { url: "https://example.com", method: "GET" };
+          default:
+            return {};
         }
-        return parsed;
       }
 
-      const pool = new WorkerPool();
+      // Deterministic YAML serializer for structured workflows
+      function yamlScalar(v) {
+        if (v === null || v === undefined) return '""';
+        if (typeof v === "number" || typeof v === "boolean") return String(v);
+        const s = String(v);
+        if (/^[a-zA-Z0-9_./-]+$/.test(s) && !/^(true|false|null|yes|no)$/i.test(s) && !/^\d+$/.test(s)) {
+          return s;
+        }
+        return JSON.stringify(s);
+      }
+
+      function emitYamlValue(val, indent) {
+        const pad = " ".repeat(indent);
+        if (Array.isArray(val)) {
+          if (val.length === 0) return "[]";
+          if (val.every((x) => typeof x !== "object" || x === null)) {
+            return `[${val.map(yamlScalar).join(", ")}]`;
+          }
+          return (
+            "\n" +
+            val
+              .map((item) => {
+                const body = emitYamlObject(item, indent + 4);
+                const trimmed = body.trimStart();
+                return `${pad}  - ${trimmed}`;
+              })
+              .join("\n")
+          );
+        }
+        if (val && typeof val === "object") {
+          const entries = Object.entries(val).filter(([, v]) => v !== undefined);
+          if (entries.length === 0) return "{}";
+          return "\n" + emitYamlObject(val, indent + 2);
+        }
+        return yamlScalar(val);
+      }
+
+      function emitYamlObject(obj, indent) {
+        const pad = " ".repeat(indent);
+        return Object.entries(obj)
+          .filter(([, v]) => v !== undefined)
+          .map(([k, v]) => {
+            const key = /^[a-zA-Z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+            const rendered = emitYamlValue(v, indent);
+            return rendered.startsWith("\n") ? `${pad}${key}:${rendered}` : `${pad}${key}: ${rendered}`;
+          })
+          .join("\n");
+      }
+
+      function workflowToYaml(wf) {
+        const doc = { name: wf.name || "workflow" };
+        if (wf.budget && Object.keys(wf.budget).length > 0) doc.budget = wf.budget;
+        if (wf.inputs && Object.keys(wf.inputs).length > 0) doc.inputs = wf.inputs;
+        doc.nodes = wf.nodes.map((n) => {
+          const out = { id: n.id, type: n.type };
+          if (n.cache) out.cache = true;
+          if (n.depends_on && n.depends_on.length > 0) out.depends_on = n.depends_on;
+          if (n.join && n.join !== "all") out.join = n.join;
+          if (n.when) out.when = n.when;
+          if (n.timeout_ms) out.timeout_ms = n.timeout_ms;
+          if (n.retry) out.retry = n.retry;
+          if (n.on_error) out.on_error = n.on_error;
+          out.with = n.with ?? {};
+          return out;
+        });
+        if (wf.outputs && Object.keys(wf.outputs).length > 0) doc.outputs = wf.outputs;
+        return emitYamlObject(doc, 0) + "\n";
+      }
+
+      // DOM elements
+      const wasmDot = document.getElementById("wasmDot");
+      const presetSelect = document.getElementById("presetSelect");
+      const primaryInputWrap = document.getElementById("primaryInputWrap");
+      const primaryInputLabel = document.getElementById("primaryInputLabel");
+      const primaryInput = document.getElementById("primaryInput");
+      const runMetricPill = document.getElementById("runMetricPill");
+      const layoutBtn = document.getElementById("layoutBtn");
+      const tabStep = document.getElementById("tabStep");
+      const tabYaml = document.getElementById("tabYaml");
+      const tabEvals = document.getElementById("tabEvals");
+      const runBtn = document.getElementById("runBtn");
+      const paletteGroups = document.getElementById("paletteGroups");
+      const canvasScroll = document.getElementById("canvasScroll");
+      const canvas = document.getElementById("canvas");
+      const edgesSvg = document.getElementById("edgesSvg");
+      const nodesLayer = document.getElementById("nodesLayer");
+      const outputChips = document.getElementById("outputChips");
+      const cacheToggle = document.getElementById("cacheToggle");
+      const cacheCount = document.getElementById("cacheCount");
+      const traceBtn = document.getElementById("traceBtn");
+      const inspectorPanel = document.getElementById("inspectorPanel");
+      const toastEl = document.getElementById("toast");
+
+      // Runtime & WorkerPool setup
+      let runtime = null;
+      let remoteTransport = null;
+      const sessionCache = { version: 1, entries: [] };
+
+      const localPool = new WorkerPool();
       const channel = new MessageChannel();
-      let flakyCalls = 0;
       serveWorkerPort(channel.port1, {
         concurrency: 4,
         handlers: {
-          mock_llm: async (req, { signal, emitChunk }) => {
-            const wfQuery = req.workflowInputs.find((i) => i.node === "query")?.output;
-            const wfIncident = req.workflowInputs.find((i) => i.node === "incident")?.output;
-            const prompt = req.inputs[0]?.output ?? wfQuery ?? wfIncident ?? "";
-            if (req.with.model === "browser-triage-prose") {
-              if (String(wfIncident ?? "").includes("OUTAGE")) {
-                await new Promise((r) => setTimeout(r, 40));
-                return {
-                  failure: "simulated 503 upstream provider outage",
-                  usage: { model: "browser-triage-prose", input_tokens: 18, output_tokens: 0 },
-                };
-              }
-              const prose = [
-                `Sure — here is the structured incident triage for: ${wfIncident ?? "incident"}\n\n`,
-                "```json\n",
-                JSON.stringify(
-                  {
-                    source: "llm-primary",
-                    actions: [
-                      {
-                        id: "LLM-201",
-                        service: "svc-gateway",
-                        priority: 1,
-                        owner: "edge",
-                        summary: "Drain overloaded edge workers and enforce max_duration_ms",
-                      },
-                      {
-                        id: "LLM-202",
-                        service: "svc-scheduler",
-                        priority: 2,
-                        owner: "core",
-                        summary: "Audit fallback recovery telemetry",
-                      },
-                    ],
-                  },
-                  null,
-                  2,
-                ),
-                "\n```",
-              ].join("");
-              for (let i = 0; i < prose.length; i += 36) {
-                if (signal.aborted) throw new Error("canceled");
-                await new Promise((r) => setTimeout(r, 25));
-                emitChunk(prose.slice(i, i + 36));
-              }
-              return {
-                output: prose,
-                usage: { model: "browser-triage-prose", input_tokens: 140, output_tokens: 58 },
-              };
+          llm: async (req, { signal, emitChunk }) => {
+            const incident = req.workflowInputs.find((i) => i.node === "incident")?.output ?? "";
+            const query = req.workflowInputs.find((i) => i.node === "query")?.output ?? "";
+            if (String(incident).includes("OUTAGE")) {
+              await new Promise((r) => setTimeout(r, 30));
+              return { failure: "503 upstream provider unavailable", usage: { model: "sim", input_tokens: 24, output_tokens: 0 } };
             }
-            if (req.with.model === "browser-rag-json") {
-              const payload = JSON.stringify({
-                status: "grounded",
-                mode: "llm",
-                answer: `Simulated browser worker grounded response for: ${wfQuery ?? prompt}`,
-                confidence: 0.93,
-                citations: 2,
-              });
-              for (let i = 0; i < payload.length; i += 28) {
-                if (signal.aborted) throw new Error("canceled");
-                await new Promise((r) => setTimeout(r, 35));
-                emitChunk(payload.slice(i, i + 28));
-              }
-              return {
-                output: payload,
-                usage: { model: "browser-rag-json", input_tokens: 180, output_tokens: 42 },
-              };
+            if (req.with.model === "triage-prose") {
+              const prose = `Incident triage complete:\n{"source":"llm-primary","actions":[{"id":"ACT-101","priority":1,"summary":"Drain hot edge shard for: ${incident || "spike"}"},{"id":"ACT-102","priority":2,"summary":"Verify p99 latency recovery"}]}`;
+              emitChunk(prose);
+              await new Promise((r) => setTimeout(r, 45));
+              return { output: prose, usage: { model: "gpt-4o-mini", input_tokens: 112, output_tokens: 46 } };
             }
-            const tokens = [
-              "Zig ",
-              "compiles ",
-              "the ",
-              "deterministic ",
-              "scheduler ",
-              "to ",
-              "WASM ",
-              `for: "${prompt}"`,
-            ];
-            let out = "";
-            for (const tok of tokens) {
+            const payload = JSON.stringify({
+              status: "grounded",
+              route: "deep",
+              answer: `Token budgets halt pending dispatches in Scheduler.zig when limits are exceeded (${query || "verified"}).`,
+              citations: 2,
+            });
+            for (let i = 0; i < payload.length; i += 32) {
               if (signal.aborted) throw new Error("canceled");
-              await new Promise((r) => setTimeout(r, 70));
-              out += tok;
-              emitChunk(tok);
+              await new Promise((r) => setTimeout(r, 20));
+              emitChunk(payload.slice(i, i + 32));
             }
-            return {
-              output: out,
-              usage: { model: String(req.with.model ?? "sim"), input_tokens: 12, output_tokens: tokens.length },
-            };
+            return { output: payload, usage: { model: String(req.with.model ?? "gpt-4o-mini"), input_tokens: 148, output_tokens: 34 } };
           },
-          flaky_llm: async (req, { emitChunk }) => {
-            flakyCalls += 1;
-            if (flakyCalls % 2 === 1) {
-              return {
-                failure: "transient 429 rate_limit_exceeded",
-                usage: { model: String(req.with.model ?? "flaky"), input_tokens: 8, output_tokens: 0 },
-              };
-            }
-            const json = '{"status":"recovered","attempts":2}';
-            emitChunk(json);
-            return {
-              output: json,
-              usage: { model: String(req.with.model ?? "flaky"), input_tokens: 8, output_tokens: 9 },
-            };
+          embed: async (req) => {
+            await new Promise((r) => setTimeout(r, 25));
+            return { output: JSON.stringify([0.88, 0.34, 0.21, 0.19]), usage: { model: String(req.with.model ?? "embed"), input_tokens: 10, output_tokens: 0 } };
           },
-          mock_embed: async (req) => {
-            await new Promise((r) => setTimeout(r, 40));
-            return {
-              output: JSON.stringify([0.92, 0.31, 0.17, 0.18]),
-              usage: { model: String(req.with.model ?? "embed-sim"), input_tokens: 9, output_tokens: 0 },
-            };
+          http: async (req) => {
+            await new Promise((r) => setTimeout(r, 25));
+            return { output: JSON.stringify({ ok: true, url: req.with.url ?? "https://example.com" }) };
           },
         },
       });
-      await pool.attachPort(channel.port2);
+      await localPool.attachPort(channel.port2);
 
-      let runtime = null;
-      let activeAbort = null;
-      let lastCheckpoint = null;
+      const remotePool = new WorkerPool();
+      function activePool() {
+        return remoteTransport && remoteTransport.isOpen() ? remotePool : localPool;
+      }
+
+      // Studio state
+      let wf = PRESET_WORKFLOWS.rag();
+      let currentYaml = workflowToYaml(wf);
+      let rawYamlOverride = false;
+      let positions = new Map();
+      let selectedNodeId = wf.nodes[0]?.id ?? null;
+      let rightTab = "step"; // "step" | "yaml" | "evals"
+      let lastPlan = null;
+      let nodeRunState = new Map(); // id -> { status, result }
+      let lastReport = null;
+      let lastEvalReport = null;
       let lastTrace = null;
-      let lastEvalExecuted = false;
-      const sessionCache = { version: 1, entries: [] };
+      let activeAbort = null;
+      let wiringFromId = null;
+      let wiringPointer = null;
+      let toastTimer = null;
 
-      function updateCacheStatus() {
-        const count = sessionCache.entries.length;
-        cacheStatus.textContent = `Cache: ${count} ${count === 1 ? "entry" : "entries"}`;
-        cacheStatus.classList.toggle("ready", cacheToggle.checked && count > 0);
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
       }
-      updateCacheStatus();
 
-      function updateCaps() {
-        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch, chunk, aggregate, extract, map | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
-      }
-      updateCaps();
-
-      function updateBudgetUI(budget, usage = null, budgetExceeded = null, elapsedMs = null) {
-        budgetPill.className = "status-pill";
-        if (budgetExceeded) {
-          budgetBanner.hidden = false;
-          budgetBanner.textContent = `BUDGET EXCEEDED — ${budgetExceeded}`;
-        } else {
-          budgetBanner.hidden = true;
-          budgetBanner.textContent = "";
+      // Build Left Palette
+      function renderPalette() {
+        paletteGroups.textContent = "";
+        const groups = new Map();
+        for (const item of STEP_CATALOG) {
+          if (!groups.has(item.group)) groups.set(item.group, []);
+          groups.get(item.group).push(item);
         }
+        for (const [groupName, items] of groups) {
+          const wrap = document.createElement("div");
+          wrap.className = "palette-group";
+          const lbl = document.createElement("div");
+          lbl.className = "palette-group-label";
+          lbl.textContent = groupName;
+          wrap.appendChild(lbl);
 
-        const hasTokenCeiling =
-          budget &&
-          (budget.max_total_tokens != null ||
-            budget.max_input_tokens != null ||
-            budget.max_output_tokens != null);
-        const hasDurationCeiling = budget && budget.max_duration_ms != null;
-        const hasCeiling = hasTokenCeiling || hasDurationCeiling;
-
-        if (!hasCeiling) {
-          if (usage) {
-            budgetPill.textContent = `Tokens: ${usage.in + usage.out} (no budget)`;
-          } else {
-            budgetPill.textContent = "Budget: none";
+          for (const item of items) {
+            const tile = document.createElement("div");
+            tile.className = "step-tile";
+            tile.draggable = true;
+            tile.dataset.stepType = item.type;
+            tile.innerHTML = `
+              <span class="grip">⋮⋮</span>
+              <span class="cat-dot" style="background:${item.color}"></span>
+              <div class="step-tile-info">
+                <span class="step-tile-type">${item.type}</span>
+                <span class="step-tile-desc">${item.desc}</span>
+              </div>
+            `;
+            tile.addEventListener("dragstart", (e) => {
+              e.dataTransfer.setData("text/dagobert-step", item.type);
+              e.dataTransfer.effectAllowed = "copy";
+            });
+            tile.addEventListener("click", () => {
+              addStepToWorkflow(item.type, selectedNodeId, null);
+            });
+            wrap.appendChild(tile);
           }
-          return;
-        }
-
-        if (!usage) {
-          const parts = [];
-          const tokLimits = [];
-          if (budget.max_total_tokens != null) tokLimits.push(`total<=${budget.max_total_tokens}`);
-          if (budget.max_input_tokens != null) tokLimits.push(`in<=${budget.max_input_tokens}`);
-          if (budget.max_output_tokens != null) tokLimits.push(`out<=${budget.max_output_tokens}`);
-          if (tokLimits.length > 0) parts.push(`${tokLimits.join(", ")} tok`);
-          if (hasDurationCeiling) parts.push(`<=${budget.max_duration_ms}ms`);
-          budgetPill.textContent = `Budget: ${parts.join(" · ")}`;
-          budgetPill.classList.add("ready");
-          return;
-        }
-
-        const totalUsed = usage.in + usage.out;
-        const parts = [];
-        if (hasTokenCeiling || totalUsed > 0) {
-          const totalCap = budget.max_total_tokens != null ? `/${budget.max_total_tokens}` : "";
-          const inCap = budget.max_input_tokens != null ? `/${budget.max_input_tokens}` : "";
-          const outCap = budget.max_output_tokens != null ? `/${budget.max_output_tokens}` : "";
-          parts.push(`${totalUsed}${totalCap} tok (in ${usage.in}${inCap}, out ${usage.out}${outCap})`);
-        }
-        if (hasDurationCeiling) {
-          const shownMs = elapsedMs != null ? Math.round(elapsedMs) : 0;
-          parts.push(`${shownMs}/${budget.max_duration_ms}ms`);
-        }
-        budgetPill.textContent = `Budget: ${parts.join(" · ")}`;
-
-        if (budgetExceeded) {
-          budgetPill.classList.add("fail");
-        } else if (
-          (budget.max_total_tokens != null && totalUsed >= budget.max_total_tokens * 0.8) ||
-          (budget.max_input_tokens != null && usage.in >= budget.max_input_tokens * 0.8) ||
-          (budget.max_output_tokens != null && usage.out >= budget.max_output_tokens * 0.8) ||
-          (hasDurationCeiling && elapsedMs != null && elapsedMs >= budget.max_duration_ms * 0.8)
-        ) {
-          budgetPill.classList.add("warn");
-        } else {
-          budgetPill.classList.add("ready");
+          paletteGroups.appendChild(wrap);
         }
       }
+      renderPalette();
 
-      function renderGraphPreview() {
-        if (!runtime) return;
-        try {
-          graphBox.textContent = runtime.graph(yamlInput.value, {
-            format: graphFormatSelect.value,
-            capabilities: pool.capabilities(),
-          });
-        } catch (err) {
-          graphBox.textContent = `Graph error: ${err.message}`;
+      function syncPrimaryInputBar() {
+        const keys = Object.keys(wf.inputs ?? {});
+        if (keys.length === 0) {
+          primaryInputWrap.style.display = "none";
+          return;
         }
+        const key = keys[0];
+        primaryInputWrap.style.display = "flex";
+        primaryInputLabel.textContent = key;
+        primaryInput.value = wf.inputValues?.[key] ?? "";
       }
 
-      function renderWavePlanPreview() {
-        if (!runtime) return;
+      primaryInput.addEventListener("input", () => {
+        const keys = Object.keys(wf.inputs ?? {});
+        if (keys.length === 0) return;
+        wf.inputValues[keys[0]] = primaryInput.value;
+        recomputePlan(false);
+      });
+
+      function recomputePlan(autoLayout = false) {
+        if (!rawYamlOverride) {
+          currentYaml = workflowToYaml(wf);
+        }
+        if (!runtime) return true;
         try {
-          const fmt = planFormatSelect.value;
-          const res = runtime.plan(yamlInput.value, {
-            format: fmt,
+          const pool = activePool();
+          lastPlan = runtime.plan(currentYaml, {
             capabilities: pool.capabilities(),
-            inputs: parseInputsEditor(),
+            inputs: wf.inputValues ?? {},
             cache: cacheToggle.checked ? sessionCache : false,
           });
-          planBox.textContent = fmt === "json" ? JSON.stringify(res, null, 2) : res;
+          if (autoLayout || positions.size === 0) {
+            computeWavePositions(lastPlan);
+          } else {
+            for (const n of lastPlan.nodes) {
+              if (!positions.has(n.id)) {
+                positions.set(n.id, { x: 40 + n.wave * 190, y: 80 });
+              }
+            }
+          }
+          if (!lastReport) {
+            runMetricPill.className = "metric-pill";
+            runMetricPill.textContent = `${lastPlan.summary.total_nodes} steps · ${lastPlan.summary.total_waves} waves`;
+          }
+          renderCanvas();
+          renderInspector();
+          return true;
         } catch (err) {
-          planBox.textContent = `Plan error: ${err.message}`;
+          runMetricPill.className = "metric-pill err";
+          runMetricPill.textContent = "Validation error";
+          showToast(err.message);
+          return false;
         }
       }
 
-      function renderPlan(summary, statuses = {}, preserveBudget = false) {
-        if (!preserveBudget) {
-          updateBudgetUI(summary.budget ?? null);
-        }
-        dagPlan.textContent = "";
-        for (const id of summary.order) {
-          const node = summary.nodes.find((n) => n.id === id);
-          const div = document.createElement("div");
-          const st = statuses[id] ?? "";
-          div.className = `node-badge ${st}`;
-          div.textContent = `${node.id} (${node.type})`;
-          const tag = document.createElement("span");
-          tag.className = "tag";
-          tag.textContent =
-            st === "cached" ? "CACHED" : st === "fallback" ? "FALLBACK" : node.execution;
-          div.appendChild(tag);
-          if (node.cache) {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = "cache";
-            div.appendChild(p);
-          }
-          if (node.has_when) {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = "when";
-            div.appendChild(p);
-          }
-          if (node.join === "any") {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = "join:any";
-            div.appendChild(p);
-          }
-          if (typeof node.timeout_ms === "number" && node.timeout_ms > 0) {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = `${node.timeout_ms}ms`;
-            div.appendChild(p);
-          }
-          if (typeof node.max_attempts === "number" && node.max_attempts > 1) {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = `${node.max_attempts}x`;
-            div.appendChild(p);
-          }
-          if (node.on_error === "fallback") {
-            const p = document.createElement("span");
-            p.className = "policy-tag";
-            p.textContent = "fallback";
-            div.appendChild(p);
-          }
-          dagPlan.appendChild(div);
+      function computeWavePositions(plan) {
+        positions.clear();
+        const rect = canvasScroll.getBoundingClientRect();
+        const availH = Math.max(460, rect.height - 20);
+        const cardW = 146;
+        const cardH = 74;
+        const waves = plan.waves ?? [];
+        const totalWaves = Math.max(1, waves.length);
+        const availW = Math.max(720, rect.width - 48);
+        const stepX = totalWaves > 1 ? Math.min(198, Math.max(168, Math.floor((availW - cardW) / (totalWaves - 1)))) : 0;
+        const totalUsedW = cardW + stepX * (totalWaves - 1);
+        const startX = Math.max(24, Math.floor((rect.width - totalUsedW) / 2));
+
+        for (const w of waves) {
+          const count = w.nodes.length;
+          const gapY = 26;
+          const colH = count * cardH + (count - 1) * gapY;
+          const startY = Math.max(46, Math.floor((availH - colH) / 2));
+          w.nodes.forEach((n, idx) => {
+            positions.set(n.id, {
+              x: startX + w.wave * stepX,
+              y: startY + idx * (cardH + gapY),
+            });
+          });
         }
       }
 
-      function renderOutputs(outputs) {
-        const entries = Object.entries(outputs ?? {});
-        if (entries.length === 0) {
-          outputsBox.textContent = "No declared outputs.";
+      function stepSubtitle(nodeObj, plannedNode, runEntry) {
+        if (runEntry?.result?.output) {
+          const raw = runEntry.result.output.replace(/\s+/g, " ").trim();
+          return raw.length > 26 ? raw.slice(0, 26) + "…" : raw;
+        }
+        if (runEntry?.result?.error) {
+          return runEntry.result.error;
+        }
+        const w = nodeObj?.with ?? {};
+        if (nodeObj?.type === "chunk") return `${w.strategy ?? "fixed"} · ${w.max_chars ?? 280}c`;
+        if (nodeObj?.type === "rank") return `${w.metric ?? "bm25"} · top ${w.top_k ?? 3}`;
+        if (nodeObj?.type === "aggregate") return `op: ${w.op ?? "collect"}`;
+        if (nodeObj?.type === "llm") return String(w.model ?? "llm");
+        if (nodeObj?.type === "extract") return `mode: ${w.mode ?? "json"}`;
+        if (nodeObj?.type === "map") return w.pointer ? `ptr ${w.pointer}` : "project list";
+        if (nodeObj?.type === "guard") return w.schema ? "json schema" : (w.format ?? "policy");
+        if (nodeObj?.type === "coalesce") return "join: any";
+        if (nodeObj?.type === "json") return w.merge ? "merge objects" : (w.pointer || "pointer");
+        if (plannedNode?.when) return `when ${plannedNode.when}`;
+        return plannedNode?.execution === "worker" ? "worker" : "in-wasm";
+      }
+
+      function renderCanvas() {
+        const nodes = lastPlan?.nodes ?? wf.nodes;
+        nodesLayer.textContent = "";
+
+        let maxX = 0;
+        let maxY = 0;
+        for (const n of nodes) {
+          const pos = positions.get(n.id) ?? { x: 40, y: 80 };
+          maxX = Math.max(maxX, pos.x + 166);
+          maxY = Math.max(maxY, pos.y + 96);
+        }
+        canvas.style.width = maxX > canvasScroll.clientWidth ? `${maxX}px` : "100%";
+        canvas.style.height = maxY > canvasScroll.clientHeight ? `${maxY}px` : "100%";
+
+        for (const pNode of nodes) {
+          const wfNode = wf.nodes.find((x) => x.id === pNode.id);
+          const pos = positions.get(pNode.id) ?? { x: 40, y: 80 };
+          const runEntry = nodeRunState.get(pNode.id);
+          const st = runEntry?.status ?? (pNode.action === "cached" ? "cached" : pNode.action === "skip_condition" ? "skipped" : "");
+
+          const card = document.createElement("div");
+          card.className = `node-card ${st} ${selectedNodeId === pNode.id ? "selected" : ""}`;
+          card.style.left = `${pos.x}px`;
+          card.style.top = `${pos.y}px`;
+          card.dataset.nodeId = pNode.id;
+
+          const color = TYPE_COLOR[pNode.type] ?? "var(--cat-data)";
+          let stateLabel = pNode.execution === "worker" ? "worker" : "wasm";
+          if (st === "succeeded") stateLabel = "✓ ok";
+          else if (st === "cached") stateLabel = "cached";
+          else if (st === "fallback") stateLabel = "fallback";
+          else if (st === "skipped") stateLabel = "skip";
+          else if (st === "failed") stateLabel = "failed";
+          else if (st === "running") stateLabel = "…";
+
+          card.innerHTML = `
+            <div class="port in" data-port="in" data-node="${pNode.id}" title="Drop wire here to add dependency"></div>
+            <div class="node-top">
+              <span class="node-type-badge">
+                <span class="cat-dot" style="background:${color}"></span>
+                ${pNode.type}
+              </span>
+              <span class="node-state ${st}">${stateLabel}</span>
+            </div>
+            <div class="node-id"></div>
+            <div class="node-sub"></div>
+            <div class="port out" data-port="out" data-node="${pNode.id}" title="Drag to connect to a downstream step"></div>
+          `;
+          card.querySelector(".node-id").textContent = pNode.id;
+          card.querySelector(".node-sub").textContent = stepSubtitle(wfNode, pNode, runEntry);
+
+          // Select & drag node card on canvas
+          card.addEventListener("pointerdown", (e) => {
+            if (e.target.closest(".port")) return;
+            selectedNodeId = pNode.id;
+            renderInspector();
+            document.querySelectorAll(".node-card").forEach((el) => {
+              el.classList.toggle("selected", el.dataset.nodeId === selectedNodeId);
+            });
+
+            const startX = e.clientX;
+            const startY = e.clientY;
+            const orig = { ...(positions.get(pNode.id) ?? { x: 40, y: 80 }) };
+            try {
+              card.setPointerCapture(e.pointerId);
+            } catch {}
+
+            const onMove = (ev) => {
+              const nx = Math.max(12, orig.x + (ev.clientX - startX));
+              const ny = Math.max(24, orig.y + (ev.clientY - startY));
+              positions.set(pNode.id, { x: nx, y: ny });
+              card.style.left = `${nx}px`;
+              card.style.top = `${ny}px`;
+              renderEdges();
+            };
+            const onUp = () => {
+              card.removeEventListener("pointermove", onMove);
+              card.removeEventListener("pointerup", onUp);
+            };
+            card.addEventListener("pointermove", onMove);
+            card.addEventListener("pointerup", onUp);
+          });
+
+          // Output port drag -> wire connection
+          const outPort = card.querySelector(".port.out");
+          outPort.addEventListener("pointerdown", (e) => {
+            e.stopPropagation();
+            if (rawYamlOverride) {
+              showToast("Switch out of custom YAML override to rewire ports");
+              return;
+            }
+            wiringFromId = pNode.id;
+            const cRect = canvas.getBoundingClientRect();
+            wiringPointer = { x: e.clientX - cRect.left, y: e.clientY - cRect.top };
+            renderEdges();
+
+            const onMove = (ev) => {
+              const r = canvas.getBoundingClientRect();
+              wiringPointer = { x: ev.clientX - r.left, y: ev.clientY - r.top };
+              document.querySelectorAll(".port.in").forEach((el) => {
+                const pr = el.getBoundingClientRect();
+                const hit = Math.hypot(ev.clientX - (pr.left + pr.width / 2), ev.clientY - (pr.top + pr.height / 2)) < 18;
+                el.classList.toggle("hover", hit && el.dataset.node !== wiringFromId);
+              });
+              renderEdges();
+            };
+            const onUp = (ev) => {
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", onUp);
+              let targetId = null;
+              document.querySelectorAll(".port.in").forEach((el) => {
+                el.classList.remove("hover");
+                const pr = el.getBoundingClientRect();
+                if (Math.hypot(ev.clientX - (pr.left + pr.width / 2), ev.clientY - (pr.top + pr.height / 2)) < 20) {
+                  targetId = el.dataset.node;
+                }
+              });
+              if (!targetId) {
+                const cardHit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".node-card");
+                if (cardHit) targetId = cardHit.dataset.nodeId;
+              }
+              const fromId = wiringFromId;
+              wiringFromId = null;
+              wiringPointer = null;
+              if (targetId && targetId !== fromId) {
+                connectDependency(fromId, targetId);
+              } else {
+                renderEdges();
+              }
+            };
+            window.addEventListener("pointermove", onMove);
+            window.addEventListener("pointerup", onUp);
+          });
+
+          // Drop palette step directly onto a card to chain after it
+          card.addEventListener("dragover", (e) => {
+            if (e.dataTransfer.types.includes("text/dagobert-step")) {
+              e.preventDefault();
+              e.stopPropagation();
+              card.classList.add("drop-target");
+            }
+          });
+          card.addEventListener("dragleave", () => card.classList.remove("drop-target"));
+          card.addEventListener("drop", (e) => {
+            const type = e.dataTransfer.getData("text/dagobert-step");
+            card.classList.remove("drop-target");
+            if (!type) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const base = positions.get(pNode.id) ?? { x: 80, y: 120 };
+            addStepToWorkflow(type, pNode.id, { x: base.x + 190, y: base.y });
+          });
+
+          nodesLayer.appendChild(card);
+        }
+
+        renderEdges();
+      }
+
+      function bezierPath(x1, y1, x2, y2) {
+        const span = x2 - x1;
+        const dx = span >= 16 ? Math.max(14, span * 0.5) : Math.max(36, Math.abs(span) * 0.5);
+        return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      }
+
+      function renderEdges() {
+        const nodes = lastPlan?.nodes ?? wf.nodes;
+        const cardSizes = new Map();
+        nodesLayer.querySelectorAll(".node-card").forEach((el) => {
+          cardSizes.set(el.dataset.nodeId, {
+            w: el.offsetWidth || 146,
+            h: el.offsetHeight || 74,
+          });
+        });
+        let svgHtml = "";
+
+        for (const n of nodes) {
+          const toPos = positions.get(n.id);
+          if (!toPos) continue;
+          const toSz = cardSizes.get(n.id) ?? { w: 146, h: 74 };
+          const x2 = toPos.x;
+          const y2 = toPos.y + toSz.h / 2;
+          for (const dep of n.depends_on ?? []) {
+            const fromPos = positions.get(dep);
+            if (!fromPos) continue;
+            const fromSz = cardSizes.get(dep) ?? { w: 146, h: 74 };
+            const x1 = fromPos.x + fromSz.w;
+            const y1 = fromPos.y + fromSz.h / 2;
+            const d = bezierPath(x1, y1, x2, y2);
+            const st = nodeRunState.get(n.id)?.status ?? "";
+            const cls = st === "succeeded" || st === "fallback" ? "ok" : st === "cached" ? "cached" : st === "skipped" ? "skipped" : "";
+            svgHtml += `
+              <g class="edge-group" data-from="${dep}" data-to="${n.id}">
+                <path class="wire ${cls}" d="${d}" />
+                <path class="wire-hit" d="${d}"><title>${dep} → ${n.id} (click to disconnect)</title></path>
+              </g>
+            `;
+          }
+        }
+
+        if (wiringFromId && wiringPointer) {
+          const fromPos = positions.get(wiringFromId);
+          if (fromPos) {
+            const fromSz = cardSizes.get(wiringFromId) ?? { w: 146, h: 74 };
+            const d = bezierPath(fromPos.x + fromSz.w, fromPos.y + fromSz.h / 2, wiringPointer.x, wiringPointer.y);
+            svgHtml += `<path class="wire-draft" d="${d}" />`;
+          }
+        }
+
+        edgesSvg.innerHTML = svgHtml;
+        edgesSvg.querySelectorAll("g.edge-group").forEach((g) => {
+          g.querySelector(".wire-hit").addEventListener("click", () => {
+            disconnectDependency(g.dataset.from, g.dataset.to);
+          });
+        });
+      }
+
+      // Drop palette step onto open canvas
+      canvas.addEventListener("dragover", (e) => {
+        if (e.dataTransfer.types.includes("text/dagobert-step")) {
+          e.preventDefault();
+          canvas.classList.add("drop-active");
+        }
+      });
+      canvas.addEventListener("dragleave", () => canvas.classList.remove("drop-active"));
+      canvas.addEventListener("drop", (e) => {
+        canvas.classList.remove("drop-active");
+        const type = e.dataTransfer.getData("text/dagobert-step");
+        if (!type) return;
+        e.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const dropPos = {
+          x: Math.max(20, Math.round(e.clientX - r.left - 73)),
+          y: Math.max(28, Math.round(e.clientY - r.top - 36)),
+        };
+        // Snap-connect to nearest step immediately to the left if close
+        let upstream = null;
+        let bestDist = 250;
+        for (const [id, pos] of positions.entries()) {
+          const dx = dropPos.x - (pos.x + 146);
+          const dy = Math.abs(dropPos.y - pos.y);
+          if (dx >= -30 && dx < 220 && dy < 120) {
+            const d = Math.hypot(dx, dy);
+            if (d < bestDist) {
+              bestDist = d;
+              upstream = id;
+            }
+          }
+        }
+        addStepToWorkflow(type, upstream, dropPos);
+      });
+
+      function uniqueStepId(base) {
+        const used = new Set(wf.nodes.map((n) => n.id));
+        if (!used.has(base)) return base;
+        let i = 2;
+        while (used.has(`${base}_${i}`)) i += 1;
+        return `${base}_${i}`;
+      }
+
+      function rewriteWithOnUnlink(node, removedId) {
+        const nextDep = node.depends_on[0] ?? null;
+        const w = node.with ?? {};
+        const tokenRe = new RegExp(`\\{\\{\\s*${removedId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\.[^}]+)?\\s*\\}\\}`, "g");
+        for (const [k, v] of Object.entries(w)) {
+          if (typeof v === "string" && tokenRe.test(v)) {
+            w[k] = v.replace(tokenRe, nextDep ? `{{${nextDep}}}` : "input");
+          }
+        }
+        if (w.from === removedId) {
+          if (nextDep) w.from = nextDep;
+          else node.with = defaultWithFor(node.type, null);
+        }
+        if (w.candidates_from === removedId) {
+          if (nextDep) w.candidates_from = nextDep;
+          else node.with = defaultWithFor(node.type, null);
+        }
+        if (Array.isArray(w.sources)) {
+          w.sources = w.sources.filter((s) => s !== removedId);
+          if (w.sources.length === 0) delete w.sources;
+        }
+        if (Array.isArray(w.prefer)) {
+          w.prefer = w.prefer.filter((s) => s !== removedId);
+          if (w.prefer.length === 0) delete w.prefer;
+        }
+      }
+
+      function addStepToWorkflow(type, upstreamId, pos) {
+        if (rawYamlOverride) {
+          showToast("Reset or select a preset to edit steps visually");
           return;
         }
-        outputsBox.textContent = JSON.stringify(outputs, null, 2);
+        const id = uniqueStepId(type);
+        let resolvedUpstream = upstreamId && wf.nodes.some((n) => n.id === upstreamId) ? upstreamId : null;
+        if (!resolvedUpstream && (type === "guard" || type === "aggregate")) {
+          resolvedUpstream = selectedNodeId || wf.nodes[wf.nodes.length - 1]?.id || null;
+        }
+        const deps = resolvedUpstream ? [resolvedUpstream] : [];
+        const newNode = {
+          id,
+          type,
+          depends_on: deps,
+          ...(type === "coalesce" ? { join: "any" } : {}),
+          with: defaultWithFor(type, deps[0] ?? null),
+        };
+        wf.nodes.push(newNode);
+        if (pos) {
+          positions.set(id, pos);
+        } else if (deps[0] && positions.has(deps[0])) {
+          const p = positions.get(deps[0]);
+          positions.set(id, { x: p.x + 176, y: p.y });
+        }
+        selectedNodeId = id;
+        rightTab = "step";
+        syncTabsUI();
+        nodeRunState.clear();
+        recomputePlan(!pos && !deps[0]);
+        showToast(deps[0] ? `Added ${id} after ${deps[0]}` : `Added ${id}`);
       }
 
-      function appendLog(line) {
-        streamLog.textContent += line + "\n";
-        streamLog.scrollTop = streamLog.scrollHeight;
+      function connectDependency(fromId, toId) {
+        const target = wf.nodes.find((n) => n.id === toId);
+        if (!target || target.depends_on.includes(fromId)) {
+          renderEdges();
+          return;
+        }
+        const prevDeps = [...target.depends_on];
+        const prevWith = structuredClone(target.with ?? {});
+        const wasStandalone = prevDeps.length === 0;
+        target.depends_on.push(fromId);
+        if (wasStandalone && JSON.stringify(prevWith) === JSON.stringify(defaultWithFor(target.type, null))) {
+          target.with = defaultWithFor(target.type, fromId);
+        } else {
+          if ("from" in target.with && !target.with.from) target.with.from = fromId;
+          if (Array.isArray(target.with.sources) && !target.with.sources.includes(fromId)) {
+            target.with.sources.push(fromId);
+          }
+          if (Array.isArray(target.with.prefer) && !target.with.prefer.includes(fromId)) {
+            target.with.prefer.push(fromId);
+          }
+        }
+        if (!recomputePlan(false)) {
+          target.depends_on = prevDeps;
+          target.with = prevWith;
+          recomputePlan(false);
+        } else {
+          nodeRunState.clear();
+          renderCanvas();
+        }
       }
 
-      function resetEvalPanel() {
-        lastEvalExecuted = false;
-        evalCasesBox.textContent = "";
-        evalSummaryPill.className = "status-pill";
-        evalSummaryPill.textContent = "Eval: idle";
-        evalReportBox.textContent =
-          'Click "Run Eval Suite" to execute offline mocked regression cases inside WASM.';
+      function disconnectDependency(fromId, toId) {
+        if (rawYamlOverride) return;
+        const target = wf.nodes.find((n) => n.id === toId);
+        if (!target) return;
+        const prevDeps = [...target.depends_on];
+        const prevWith = structuredClone(target.with ?? {});
+        target.depends_on = target.depends_on.filter((d) => d !== fromId);
+        rewriteWithOnUnlink(target, fromId);
+        if (!recomputePlan(false)) {
+          target.depends_on = prevDeps;
+          target.with = prevWith;
+          recomputePlan(false);
+        } else {
+          nodeRunState.clear();
+          renderCanvas();
+        }
       }
 
-      function renderEvalCards(report) {
-        evalCasesBox.textContent = "";
-        for (const c of report.cases ?? []) {
-          const card = document.createElement("div");
-          card.className = `eval-case-card ${c.passed ? "pass" : "fail"}`;
+      function removeStep(nodeId) {
+        if (wf.nodes.length <= 1) {
+          showToast("Workflow needs at least one step");
+          return;
+        }
+        const snapshot = structuredClone(wf);
+        wf.nodes = wf.nodes.filter((n) => n.id !== nodeId);
+        for (const n of wf.nodes) {
+          const hadDep = (n.depends_on ?? []).includes(nodeId);
+          n.depends_on = (n.depends_on ?? []).filter((d) => d !== nodeId);
+          if (hadDep) rewriteWithOnUnlink(n, nodeId);
+        }
+        for (const [outKey, spec] of Object.entries(wf.outputs ?? {})) {
+          const refNode = typeof spec === "string" ? spec : spec?.node;
+          if (refNode === nodeId) delete wf.outputs[outKey];
+        }
+        positions.delete(nodeId);
+        selectedNodeId = wf.nodes[0]?.id ?? null;
+        if (!recomputePlan(false)) {
+          wf = snapshot;
+          recomputePlan(false);
+        }
+      }
 
-          const header = document.createElement("div");
-          header.className = "eval-case-header";
-          const title = document.createElement("span");
-          title.textContent = `${c.passed ? "PASS" : "FAIL"} · ${c.name}`;
-          const meta = document.createElement("span");
-          meta.style.color = "var(--muted)";
-          meta.style.fontWeight = "400";
-          const fbNote = c.fallbacks_used ? ` · fallbacks=${c.fallbacks_used}` : "";
-          const budgetNote = c.budget_exceeded ? ` · budget=${c.budget_exceeded}` : "";
-          meta.textContent = `tokens=${c.total_tokens} · cached=${c.cached}${fbNote}${budgetNote}`;
-          header.appendChild(title);
-          header.appendChild(meta);
-          card.appendChild(header);
+      // Right Panel Renderer (Step Inspector | YAML | Evals)
+      function syncTabsUI() {
+        tabStep.classList.toggle("active", rightTab === "step");
+        tabYaml.classList.toggle("active", rightTab === "yaml");
+        tabEvals.classList.toggle("active", rightTab === "evals");
+      }
 
-          if (Array.isArray(c.failures) && c.failures.length > 0) {
-            const list = document.createElement("ul");
-            list.className = "eval-failures";
-            for (const f of c.failures) {
-              const li = document.createElement("li");
-              const label = [f.kind, f.target, f.pointer].filter(Boolean).join(" ");
-              li.textContent = `${label}: ${f.message} (expected=${f.expected}, actual=${f.actual})`;
-              list.appendChild(li);
+      tabStep.addEventListener("click", () => {
+        rightTab = "step";
+        syncTabsUI();
+        renderInspector();
+      });
+      tabYaml.addEventListener("click", () => {
+        rightTab = "yaml";
+        syncTabsUI();
+        renderInspector();
+      });
+      tabEvals.addEventListener("click", () => {
+        rightTab = "evals";
+        syncTabsUI();
+        renderInspector();
+      });
+
+      function renderInspector() {
+        inspectorPanel.textContent = "";
+
+        if (rightTab === "yaml") {
+          inspectorPanel.innerHTML = `
+            <div class="panel-title">
+              <h3>Workflow YAML</h3>
+              <button id="applyYamlBtn" type="button" style="height:24px;font-size:11.5px">Apply</button>
+            </div>
+            <textarea id="yamlEditor" class="code-area" style="flex:1;min-height:360px" spellcheck="false"></textarea>
+            <div class="field" style="border-top:1px solid var(--border);padding-top:10px">
+              <label>Remote Native Worker (optional)</label>
+              <div style="display:flex;gap:6px">
+                <input id="wsUrlInput" type="text" value="ws://127.0.0.1:7070" style="flex:1" />
+                <button id="wsConnectBtn" type="button">Connect</button>
+              </div>
+              <span id="wsStatusText" style="font-size:11px;color:var(--muted)">
+                ${remoteTransport?.isOpen() ? "Connected to native worker" : "Using built-in WASM + browser worker"}
+              </span>
+            </div>
+          `;
+          const editor = document.getElementById("yamlEditor");
+          editor.value = currentYaml;
+          document.getElementById("applyYamlBtn").addEventListener("click", () => {
+            const prev = currentYaml;
+            currentYaml = editor.value;
+            rawYamlOverride = true;
+            if (recomputePlan(true)) {
+              showToast("Applied YAML");
+            } else {
+              currentYaml = prev;
             }
-            card.appendChild(list);
-          }
-
-          evalCasesBox.appendChild(card);
+          });
+          document.getElementById("wsConnectBtn").addEventListener("click", async () => {
+            const url = document.getElementById("wsUrlInput").value.trim();
+            try {
+              remoteTransport = await remotePool.connectWebSocket(url);
+              showToast(`Connected ${url}`);
+              recomputePlan(false);
+            } catch (err) {
+              showToast(`Worker error: ${err.message}`);
+            }
+          });
+          return;
         }
-      }
 
-      function runEvalSuite() {
-        if (!runtime) return;
-        try {
-          const filterVal = evalFilterInput.value.trim();
-          const evalOpts = filterVal ? { filter: filterVal } : {};
-          const report = runtime.eval(yamlInput.value, evalInput.value, evalOpts);
-          lastEvalExecuted = true;
-          renderEvalCards(report);
-          evalSummaryPill.className = `status-pill ${report.passed ? "ready" : "fail"}`;
-          const fbSuffix = report.fallbacks_used ? ` (${report.fallbacks_used} fb)` : "";
-          evalSummaryPill.textContent = `Eval: ${report.passed_cases}/${report.total_cases} passed${fbSuffix}`;
-          if (evalFormatSelect.value === "text") {
-            evalReportBox.textContent = runtime.eval(yamlInput.value, evalInput.value, {
-              ...evalOpts,
-              format: "text",
-            });
+        if (rightTab === "evals") {
+          inspectorPanel.innerHTML = `
+            <div class="panel-title">
+              <h3>Offline Evals</h3>
+              <button id="runEvalBtn" class="primary" type="button" style="height:26px;font-size:11.5px;padding:0 10px">Run Suite</button>
+            </div>
+            <div id="evalResultsList" class="eval-list"></div>
+            <div class="field" style="flex:1;display:flex">
+              <label>Suite (.eval.yaml)</label>
+              <textarea id="evalSuiteEditor" class="code-area" style="flex:1;min-height:220px" spellcheck="false"></textarea>
+            </div>
+          `;
+          const suiteEditor = document.getElementById("evalSuiteEditor");
+          suiteEditor.value = wf.evalSuite ?? "";
+          suiteEditor.addEventListener("input", () => {
+            wf.evalSuite = suiteEditor.value;
+          });
+          const listEl = document.getElementById("evalResultsList");
+          if (lastEvalReport) {
+            for (const c of lastEvalReport.cases ?? []) {
+              const row = document.createElement("div");
+              row.className = `eval-row ${c.passed ? "pass" : "fail"}`;
+              row.innerHTML = `
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${c.name}</span>
+                <span class="eval-badge">${c.passed ? "PASS" : "FAIL"}</span>
+              `;
+              listEl.appendChild(row);
+            }
           } else {
-            evalReportBox.textContent = JSON.stringify(report, null, 2);
+            listEl.innerHTML = `<span style="color:var(--muted);font-size:11.5px">Mocked regression cases run inside WASM with zero API calls.</span>`;
           }
-        } catch (err) {
-          lastEvalExecuted = false;
-          evalCasesBox.textContent = "";
-          evalSummaryPill.className = "status-pill fail";
-          evalSummaryPill.textContent = "Eval: error";
-          evalReportBox.textContent = `Eval error: ${err.message}`;
+          document.getElementById("runEvalBtn").addEventListener("click", () => {
+            if (!runtime) return;
+            try {
+              lastEvalReport = runtime.eval(currentYaml, wf.evalSuite ?? "");
+              showToast(`Evals: ${lastEvalReport.passed_cases}/${lastEvalReport.total_cases} passed`);
+              renderInspector();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+          return;
         }
-      }
 
-      try {
-        runtime = await Dagobert.load("../bin/dagobert.wasm");
-        wasmStatus.textContent = "dagobert.wasm ABI v1 ready";
-        wasmStatus.classList.add("ready");
-        renderPlan(
-          runtime.validate(yamlInput.value, {
-            capabilities: pool.capabilities(),
-            inputs: parseInputsEditor(),
-          }),
-        );
-        renderWavePlanPreview();
-        renderGraphPreview();
-      } catch (err) {
-        wasmStatus.textContent = `Failed to load ../bin/dagobert.wasm (${err.message})`;
-      }
+        // Step Inspector tab
+        const pNode = (lastPlan?.nodes ?? []).find((n) => n.id === selectedNodeId);
+        const wfNode = wf.nodes.find((n) => n.id === selectedNodeId);
+        if (!pNode && !wfNode) {
+          inspectorPanel.innerHTML = `
+            <div class="panel-title"><h3>Step Inspector</h3></div>
+            <p style="color:var(--muted);margin:0">Select a step on the canvas or drag a new step from the left rail.</p>
+          `;
+          return;
+        }
 
-      presetSelect.addEventListener("change", () => {
-        yamlInput.value = PRESETS[presetSelect.value];
-        inputsJson.value = PRESET_INPUTS[presetSelect.value] ?? "{}";
-        evalInput.value = PRESET_EVALS[presetSelect.value] ?? "";
-        evalFilterInput.value = "";
-        resetEvalPanel();
-        lastCheckpoint = null;
-        resumeBtn.disabled = true;
-        if (runtime) {
+        const type = wfNode?.type ?? pNode?.type;
+        const color = TYPE_COLOR[type] ?? "var(--cat-data)";
+        const runEntry = nodeRunState.get(selectedNodeId);
+
+        const head = document.createElement("div");
+        head.className = "panel-title";
+        head.innerHTML = `
+          <h3 style="display:flex;align-items:center;gap:6px">
+            <span class="cat-dot" style="background:${color}"></span>
+            <span>${type} step</span>
+          </h3>
+        `;
+        if (!rawYamlOverride && wfNode) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "danger";
+          delBtn.style.height = "24px";
+          delBtn.style.padding = "0 8px";
+          delBtn.style.fontSize = "11px";
+          delBtn.textContent = "Remove";
+          delBtn.addEventListener("click", () => removeStep(wfNode.id));
+          head.appendChild(delBtn);
+        }
+        inspectorPanel.appendChild(head);
+
+        if (wfNode && !rawYamlOverride) {
+          // Step ID + Cache row
+          const idField = document.createElement("div");
+          idField.className = "field";
+          idField.innerHTML = `<label>Step ID</label>`;
+          const idInput = document.createElement("input");
+          idInput.value = wfNode.id;
+          idInput.addEventListener("change", () => {
+            const next = idInput.value.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
+            if (!next || next === wfNode.id || wf.nodes.some((n) => n.id === next)) {
+              idInput.value = wfNode.id;
+              return;
+            }
+            const old = wfNode.id;
+            wfNode.id = next;
+            const renameRe = new RegExp(`\\{\\{\\s*${old.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\.[^}]+)?\\s*\\}\\}`, "g");
+            for (const n of wf.nodes) {
+              n.depends_on = (n.depends_on ?? []).map((d) => (d === old ? next : d));
+              if (n.with?.from === old) n.with.from = next;
+              if (n.with?.candidates_from === old) n.with.candidates_from = next;
+              if (Array.isArray(n.with?.sources)) n.with.sources = n.with.sources.map((s) => (s === old ? next : s));
+              if (Array.isArray(n.with?.prefer)) n.with.prefer = n.with.prefer.map((s) => (s === old ? next : s));
+              for (const [k, v] of Object.entries(n.with ?? {})) {
+                if (typeof v === "string" && renameRe.test(v)) {
+                  n.with[k] = v.replace(renameRe, (_, suffix) => `{{${next}${suffix ?? ""}}}`);
+                }
+              }
+            }
+            for (const spec of Object.values(wf.outputs ?? {})) {
+              if (spec && typeof spec === "object" && spec.node === old) spec.node = next;
+            }
+            if (positions.has(old)) {
+              positions.set(next, positions.get(old));
+              positions.delete(old);
+            }
+            selectedNodeId = next;
+            recomputePlan(false);
+          });
+          idField.appendChild(idInput);
+          inspectorPanel.appendChild(idField);
+
+          const toggles = document.createElement("div");
+          toggles.className = "row-inline";
+          toggles.innerHTML = `
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer">
+              <input id="stepCacheChk" type="checkbox" ${wfNode.cache ? "checked" : ""} style="height:auto" />
+              Memoize (SHA-256)
+            </label>
+            <select id="stepJoinSel" style="width:108px;height:26px;font-size:11.5px">
+              <option value="all" ${(wfNode.join ?? "all") === "all" ? "selected" : ""}>join: all</option>
+              <option value="any" ${wfNode.join === "any" ? "selected" : ""}>join: any</option>
+            </select>
+          `;
+          inspectorPanel.appendChild(toggles);
+          toggles.querySelector("#stepCacheChk").addEventListener("change", (e) => {
+            wfNode.cache = e.target.checked;
+            recomputePlan(false);
+          });
+          toggles.querySelector("#stepJoinSel").addEventListener("change", (e) => {
+            wfNode.join = e.target.value;
+            recomputePlan(false);
+          });
+
+          // Dependencies chips + quick connect
+          const depField = document.createElement("div");
+          depField.className = "field";
+          depField.innerHTML = `<label>Depends on</label><div class="dep-chips" id="depChips"></div>`;
+          const chipsEl = depField.querySelector("#depChips");
+          for (const dep of wfNode.depends_on ?? []) {
+            const chip = document.createElement("span");
+            chip.className = "dep-chip";
+            chip.innerHTML = `<span>${dep}</span><button type="button" title="Unlink">×</button>`;
+            chip.querySelector("button").addEventListener("click", () => disconnectDependency(dep, wfNode.id));
+            chipsEl.appendChild(chip);
+          }
+          const candidates = wf.nodes.filter((n) => n.id !== wfNode.id && !(wfNode.depends_on ?? []).includes(n.id));
+          if (candidates.length > 0) {
+            const addSel = document.createElement("select");
+            addSel.style.height = "24px";
+            addSel.style.fontSize = "11px";
+            addSel.style.width = "auto";
+            addSel.innerHTML = `<option value="">+ link step…</option>` + candidates.map((c) => `<option value="${c.id}">${c.id}</option>`).join("");
+            addSel.addEventListener("change", () => {
+              if (addSel.value) connectDependency(addSel.value, wfNode.id);
+            });
+            chipsEl.appendChild(addSel);
+          }
+          inspectorPanel.appendChild(depField);
+
+          // Step `with` config editor (JSON)
+          const withField = document.createElement("div");
+          withField.className = "field";
+          withField.innerHTML = `<label>Step Options (with)</label>`;
+          const withArea = document.createElement("textarea");
+          withArea.rows = 7;
+          withArea.spellcheck = false;
+          withArea.value = JSON.stringify(wfNode.with ?? {}, null, 2);
+          withArea.addEventListener("change", () => {
+            try {
+              const parsed = JSON.parse(withArea.value);
+              const prev = wfNode.with;
+              wfNode.with = parsed;
+              if (!recomputePlan(false)) {
+                wfNode.with = prev;
+                withArea.value = JSON.stringify(prev, null, 2);
+              }
+            } catch (err) {
+              showToast("Options must be valid JSON");
+            }
+          });
+          withField.appendChild(withArea);
+          inspectorPanel.appendChild(withField);
+        }
+
+        // Last run output for selected step
+        const outField = document.createElement("div");
+        outField.className = "field";
+        const usage = runEntry?.result?.usage;
+        const usageNote = usage ? ` · ${(usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)} tok` : "";
+        outField.innerHTML = `<label>Step Output${usageNote}</label>`;
+        const pre = document.createElement("pre");
+        pre.className = "output-preview";
+        if (runEntry?.result?.output) {
           try {
-            renderPlan(
-              runtime.validate(yamlInput.value, {
-                capabilities: pool.capabilities(),
-                inputs: parseInputsEditor(),
-              }),
-            );
-          } catch {}
-          renderWavePlanPreview();
-          renderGraphPreview();
+            pre.textContent = JSON.stringify(JSON.parse(runEntry.result.output), null, 2);
+          } catch {
+            pre.textContent = runEntry.result.output;
+          }
+        } else if (runEntry?.result?.error) {
+          pre.textContent = `Error: ${runEntry.result.error}`;
+        } else if (runEntry?.status === "skipped") {
+          pre.textContent = "Skipped (branch condition not active).";
+        } else {
+          pre.textContent = "Run workflow to inspect step output.";
         }
+        outField.appendChild(pre);
+        inspectorPanel.appendChild(outField);
+      }
+
+      // Execute DAG via dagobert.wasm
+      async function runWorkflow() {
+        if (!runtime) return;
+        if (activeAbort) {
+          activeAbort.abort();
+          return;
+        }
+        nodeRunState.clear();
+        activeAbort = new AbortController();
+        runBtn.textContent = "■ Stop";
+        const t0 = performance.now();
+
+        try {
+          const report = await runtime.run(currentYaml, {
+            pool: activePool(),
+            inputs: wf.inputValues ?? {},
+            cache: cacheToggle.checked ? sessionCache : false,
+            trace: true,
+            signal: activeAbort.signal,
+            onEvent: (ev) => {
+              if (ev.type === "node_started") {
+                nodeRunState.set(ev.node, { status: "running" });
+                renderCanvas();
+              } else if (ev.type === "node_cached") {
+                nodeRunState.set(ev.node, { status: "cached", result: ev.result });
+                renderCanvas();
+              } else if (ev.type === "node_skipped") {
+                nodeRunState.set(ev.node, { status: "skipped" });
+                renderCanvas();
+              } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
+                const st = ev.result.fallback_used ? "fallback" : ev.result.status;
+                nodeRunState.set(ev.node, { status: st, result: ev.result });
+                renderCanvas();
+              }
+            },
+          });
+
+          const ms = (performance.now() - t0).toFixed(1);
+          lastReport = report;
+          lastTrace = report.trace ?? null;
+          traceBtn.disabled = !lastTrace;
+          cacheCount.textContent = String(sessionCache.entries.length);
+
+          const totalTok = (report.totalInputTokens ?? 0) + (report.totalOutputTokens ?? 0);
+          runMetricPill.className = `metric-pill ${report.succeeded ? "ok" : "err"}`;
+          const tokPart = totalTok > 0 ? ` · ${totalTok} tok` : "";
+          const cachePart = report.cached > 0 ? ` · ${report.cached} cached` : "";
+          runMetricPill.textContent = `${report.succeeded ? "Succeeded" : "Failed"} in ${ms} ms${cachePart}${tokPart}`;
+
+          renderOutputBar(report);
+          renderInspector();
+        } catch (err) {
+          runMetricPill.className = "metric-pill err";
+          runMetricPill.textContent = "Run error";
+          showToast(err.message);
+        } finally {
+          activeAbort = null;
+          runBtn.textContent = "▶ Run";
+        }
+      }
+
+      function renderOutputBar(report) {
+        outputChips.textContent = "";
+        const entries = Object.entries(report.outputs ?? {});
+        if (entries.length === 0) {
+          const last = report.results?.[report.results.length - 1];
+          const span = document.createElement("span");
+          span.className = "out-chip";
+          span.innerHTML = `<b>result</b> ${last?.output ?? (report.succeeded ? "ok" : "failed")}`;
+          outputChips.appendChild(span);
+          return;
+        }
+        for (const [k, v] of entries) {
+          const chip = document.createElement("span");
+          chip.className = "out-chip";
+          const b = document.createElement("b");
+          b.textContent = `${k}:`;
+          const txt = document.createElement("span");
+          txt.textContent = String(v);
+          chip.append(b, txt);
+          chip.title = `${k}: ${v}`;
+          outputChips.appendChild(chip);
+        }
+      }
+
+      // Wire top controls
+      presetSelect.addEventListener("change", () => {
+        const factory = PRESET_WORKFLOWS[presetSelect.value] ?? PRESET_WORKFLOWS.rag;
+        wf = factory();
+        rawYamlOverride = false;
+        selectedNodeId = wf.nodes[0]?.id ?? null;
+        nodeRunState.clear();
+        lastReport = null;
+        lastEvalReport = null;
+        syncPrimaryInputBar();
+        recomputePlan(true);
       });
 
-      runEvalBtn.addEventListener("click", () => {
-        runEvalSuite();
-      });
-
-      evalFormatSelect.addEventListener("change", () => {
-        if (lastEvalExecuted) runEvalSuite();
-      });
-
-      graphFormatSelect.addEventListener("change", () => {
-        renderGraphPreview();
-      });
-
-      planFormatSelect.addEventListener("change", () => {
-        renderWavePlanPreview();
+      layoutBtn.addEventListener("click", () => {
+        if (lastPlan) {
+          computeWavePositions(lastPlan);
+          renderCanvas();
+        }
       });
 
       cacheToggle.addEventListener("change", () => {
-        updateCacheStatus();
-        renderWavePlanPreview();
+        recomputePlan(false);
       });
 
-      clearCacheBtn.addEventListener("click", () => {
-        sessionCache.entries = [];
-        updateCacheStatus();
-        renderWavePlanPreview();
-        appendLog("[cache] Cleared session memoization cache.");
-      });
-
-      downloadTraceBtn.addEventListener("click", () => {
+      traceBtn.addEventListener("click", () => {
         if (!lastTrace) return;
-        const blob = new Blob([JSON.stringify(lastTrace, null, 2)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(new Blob([JSON.stringify(lastTrace, null, 2)], { type: "application/json" }));
         const a = document.createElement("a");
         a.href = url;
-        a.download = "dagobert-trace.json";
+        a.download = `${wf.name || "dagobert"}-trace.json`;
         a.click();
         URL.revokeObjectURL(url);
       });
 
-      validateBtn.addEventListener("click", () => {
-        if (!runtime) return;
-        try {
-          const inputs = parseInputsEditor();
-          const summary = runtime.validate(yamlInput.value, {
-            capabilities: pool.capabilities(),
-            inputs,
-          });
-          renderPlan(summary);
-          renderWavePlanPreview();
-          renderGraphPreview();
-          reportBox.textContent = JSON.stringify(summary, null, 2);
-        } catch (err) {
-          reportBox.textContent = `Validation error: ${err.message}`;
-        }
-      });
+      runBtn.addEventListener("click", runWorkflow);
 
-      planBtn.addEventListener("click", () => {
-        renderWavePlanPreview();
-      });
-
-      connectWsBtn.addEventListener("click", async () => {
-        try {
-          const token = wsToken.value.trim();
-          await pool.connectWebSocket(wsUrl.value.trim(), token ? { token } : {});
-          updateCaps();
-          renderWavePlanPreview();
-          renderGraphPreview();
-          appendLog(`[ws] Connected to ${wsUrl.value.trim()}${token ? " (authenticated)" : ""}`);
-        } catch (err) {
-          appendLog(`[ws] Error: ${err.message}`);
-        }
-      });
-
-      async function executeRun(resumeFrom = null) {
-        if (!runtime) return;
-        streamLog.textContent = "";
-        const statuses = {};
-        let summary;
-        let inputs;
-        try {
-          inputs = parseInputsEditor();
-          summary = runtime.validate(yamlInput.value, {
-            capabilities: pool.capabilities(),
-            inputs,
-          });
-          renderPlan(summary, statuses);
-          renderWavePlanPreview();
-          renderGraphPreview();
-        } catch (err) {
-          reportBox.textContent = `Validation error: ${err.message}`;
-          return;
-        }
-
-        activeAbort = new AbortController();
-        runBtn.disabled = true;
-        cancelBtn.disabled = false;
-        const t0 = performance.now();
-
-        try {
-          const report = await runtime.run(yamlInput.value, {
-            pool,
-            inputs,
-            resumeFrom,
-            cache: cacheToggle.checked ? sessionCache : false,
-            trace: true,
-            signal: activeAbort.signal,
-            onCheckpoint: (cp) => {
-              lastCheckpoint = cp;
-              resumeBtn.disabled = cp.length === 0;
-            },
-            onEvent: (ev) => {
-              if (ev.type === "node_started") {
-                appendLog(`[start] ${ev.node} (${ev.nodeType}) -> worker`);
-              } else if (ev.type === "node_chunk") {
-                streamLog.textContent += ev.delta;
-              } else if (ev.type === "budget_exceeded") {
-                budgetBanner.hidden = false;
-                budgetBanner.textContent = `BUDGET EXCEEDED — ${ev.reason}`;
-                budgetPill.className = "status-pill fail";
-                appendLog(`[budget_exceeded] ${ev.reason}`);
-              } else if (ev.type === "node_cached") {
-                statuses[ev.node] = "cached";
-                renderPlan(summary, statuses, true);
-                appendLog(`[cached] ${ev.node} (SHA-256 memoization hit, 0 tokens)`);
-              } else if (ev.type === "node_retrying") {
-                statuses[ev.node] = "retrying";
-                renderPlan(summary, statuses, true);
-                appendLog(
-                  `[retry] ${ev.node} attempt ${ev.attempt}/${ev.maxAttempts} in ${ev.delayMs}ms (${ev.reason})`,
-                );
-              } else if (ev.type === "node_skipped") {
-                statuses[ev.node] = "skipped";
-                renderPlan(summary, statuses, true);
-                appendLog(`[skipped] ${ev.node} (${ev.reason})`);
-              } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
-                const usedFallback = Boolean(ev.result.fallback_used);
-                statuses[ev.node] = usedFallback ? "fallback" : ev.result.status;
-                renderPlan(summary, statuses, true);
-                const attemptsNote =
-                  ev.result.attempts && ev.result.attempts > 1
-                    ? `, attempts=${ev.result.attempts}`
-                    : "";
-                const fbNote = usedFallback ? `, fallback (${ev.result.error ?? "error"})` : "";
-                appendLog(
-                  `\n[${usedFallback ? "fallback" : ev.result.status}] ${ev.node} (${ev.execution}${attemptsNote}${fbNote})`,
-                );
-              }
-            },
-          });
-          const elapsedNum = performance.now() - t0;
-          const elapsed = elapsedNum.toFixed(2);
-          lastTrace = report.trace ?? null;
-          downloadTraceBtn.disabled = !lastTrace;
-          updateBudgetUI(
-            summary.budget ?? null,
-            { in: report.totalInputTokens ?? 0, out: report.totalOutputTokens ?? 0 },
-            report.budgetExceeded ?? null,
-            elapsedNum,
-          );
-          updateCacheStatus();
-          renderWavePlanPreview();
-          renderOutputs(report.outputs);
-          appendLog(
-            `Done in ${elapsed} ms (cached=${report.cached}, fallbacks=${report.fallbacksUsed ?? 0}, tokens=${(report.totalInputTokens ?? 0) + (report.totalOutputTokens ?? 0)})`,
-          );
-          reportBox.textContent = JSON.stringify(report, null, 2);
-        } catch (err) {
-          reportBox.textContent = `Execution error: ${err.message}`;
-        } finally {
-          runBtn.disabled = false;
-          cancelBtn.disabled = true;
-          activeAbort = null;
-        }
+      // Initialize WASM
+      syncPrimaryInputBar();
+      try {
+        runtime = await Dagobert.load("../bin/dagobert.wasm");
+        wasmDot.classList.add("ready");
+        wasmDot.title = "dagobert.wasm ABI v1 ready";
+        recomputePlan(true);
+      } catch (err) {
+        runMetricPill.className = "metric-pill err";
+        runMetricPill.textContent = "Failed to load dagobert.wasm";
+        showToast(err.message);
       }
-
-      runBtn.addEventListener("click", () => executeRun(null));
-      resumeBtn.addEventListener("click", () => executeRun(lastCheckpoint));
-      cancelBtn.addEventListener("click", () => activeAbort?.abort());
     </script>
   </body>
 </html>
