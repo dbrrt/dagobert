@@ -4,6 +4,7 @@
 const std = @import("std");
 const Cache = @import("Cache.zig");
 const Engine = @import("Engine.zig");
+const eval_runner = @import("eval_runner.zig");
 const Executor = @import("Executor.zig");
 const graph_export = @import("graph_export.zig");
 const http_transport = @import("http_transport.zig");
@@ -56,6 +57,7 @@ const usage =
     \\  dagobert run [-concurrency N] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-checkpoint <cp.json>] [-cache <cache.json>] [-outputs <outputs.json>] [-outputs-only] [-trace <trace.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
     \\  dagobert graph [-format mermaid|dot|json] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
     \\  dagobert plan [-format text|json] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-cache <cache.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
+    \\  dagobert eval [-format text|json] [-workflow <workflow.yaml>] [-concurrency N] [-worker ws://host:port] [-worker-auth-env VAR] <suite.yaml>
     \\  dagobert worker [-listen 127.0.0.1:7070] [-concurrency N] [-allow-shell] [-auth-env VAR] [-allow-origin ORIGIN]
     \\
 ;
@@ -92,9 +94,10 @@ const CliInput = struct {
 };
 
 const Args = struct {
-    command: enum { validate, run, graph, plan, worker },
+    command: enum { validate, run, graph, plan, eval, worker },
     concurrency: usize = 4,
     path: []const u8 = "",
+    workflow_path: ?[]const u8 = null,
     resume_path: ?[]const u8 = null,
     checkpoint_path: ?[]const u8 = null,
     cache_path: ?[]const u8 = null,
@@ -103,6 +106,7 @@ const Args = struct {
     trace_path: ?[]const u8 = null,
     graph_format: graph_export.Format = .mermaid,
     plan_format: plan_export.Format = .text,
+    eval_format: eval_runner.Format = .text,
     listen: []const u8 = "127.0.0.1:7070",
     allow_shell: bool = false,
     auth_env: ?[]const u8 = null,
@@ -147,9 +151,12 @@ const Args = struct {
                 break :value if (i < argv.len) argv[i] else return null;
             };
 
-            if ((args.command == .run or args.command == .worker) and std.mem.eql(u8, name, "concurrency")) {
+            if ((args.command == .run or args.command == .worker or args.command == .eval) and std.mem.eql(u8, name, "concurrency")) {
                 args.concurrency = std.fmt.parseInt(usize, value, 10) catch return null;
                 if (args.concurrency == 0) return null;
+            } else if (args.command == .eval and std.mem.eql(u8, name, "workflow")) {
+                if (value.len == 0) return null;
+                args.workflow_path = value;
             } else if ((args.command == .run or args.command == .plan) and std.mem.eql(u8, name, "resume")) {
                 if (value.len == 0) return null;
                 args.resume_path = value;
@@ -169,6 +176,8 @@ const Args = struct {
                 args.graph_format = graph_export.parseFormat(value) orelse return null;
             } else if (args.command == .plan and std.mem.eql(u8, name, "format")) {
                 args.plan_format = plan_export.parseFormat(value) orelse return null;
+            } else if (args.command == .eval and std.mem.eql(u8, name, "format")) {
+                args.eval_format = eval_runner.parseFormat(value) orelse return null;
             } else if (args.command == .worker and std.mem.eql(u8, name, "listen")) {
                 if (value.len == 0) return null;
                 args.listen = value;
@@ -178,10 +187,10 @@ const Args = struct {
             } else if (args.command == .worker and std.mem.eql(u8, name, "allow-origin")) {
                 if (value.len == 0) return null;
                 origins_list.append(arena, value) catch return null;
-            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan) and std.mem.eql(u8, name, "worker")) {
+            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan or args.command == .eval) and std.mem.eql(u8, name, "worker")) {
                 if (value.len == 0) return null;
                 workers_list.append(arena, value) catch return null;
-            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan) and std.mem.eql(u8, name, "worker-auth-env")) {
+            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan or args.command == .eval) and std.mem.eql(u8, name, "worker-auth-env")) {
                 if (value.len == 0) return null;
                 args.worker_auth_env = value;
             } else if ((args.command == .run or args.command == .validate or args.command == .plan) and std.mem.eql(u8, name, "input")) {
@@ -287,13 +296,37 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
         return serveWorkerUntilSignal(worker, io, addr);
     }
 
-    const source = Io.Dir.cwd().readFileAlloc(io, args.path, arena, .unlimited) catch |err| {
-        problem.* = try std.fmt.allocPrint(arena, "cannot read {s}: {t}", .{ args.path, err });
+    var maybe_suite: ?eval_runner.Suite = null;
+    const wf_path: []const u8 = if (args.command == .eval) blk: {
+        const suite_source = Io.Dir.cwd().readFileAlloc(io, args.path, arena, .unlimited) catch |err| {
+            problem.* = try std.fmt.allocPrint(arena, "cannot read {s}: {t}", .{ args.path, err });
+            return error.Reported;
+        };
+        const parsed_suite = eval_runner.parseSuite(arena, suite_source, problem) catch |err| switch (err) {
+            error.InvalidSuite => {
+                problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ args.path, problem.* });
+                return error.Reported;
+            },
+            error.OutOfMemory => |e| return e,
+        };
+        maybe_suite = parsed_suite;
+        if (args.workflow_path) |wp| break :blk wp;
+        if (parsed_suite.workflow) |sw| break :blk try resolveSuiteWorkflowPath(arena, args.path, sw);
+        problem.* = try std.fmt.allocPrint(
+            arena,
+            "{s}: eval suite has no \"workflow\" path (set \"workflow:\" in suite YAML or pass -workflow <workflow.yaml>)",
+            .{args.path},
+        );
+        return error.Reported;
+    } else args.path;
+
+    const source = Io.Dir.cwd().readFileAlloc(io, wf_path, arena, .unlimited) catch |err| {
+        problem.* = try std.fmt.allocPrint(arena, "cannot read {s}: {t}", .{ wf_path, err });
         return error.Reported;
     };
     const wf = workflow.parse(arena, source, problem) catch |err| switch (err) {
         error.InvalidWorkflow => {
-            problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ args.path, problem.* });
+            problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ wf_path, problem.* });
             return error.Reported;
         },
         error.OutOfMemory => |e| return e,
@@ -545,12 +578,63 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
                 return error.Reported;
             }
         },
+        .eval => {
+            const report = evalUntilSignal(arena, io, engine, wf, maybe_suite.?, problem) catch |err| return reported(err);
+            const rendered = try eval_runner.render(arena, report, args.eval_format);
+            try stdout.writeAll(rendered);
+            if (rendered.len == 0 or rendered[rendered.len - 1] != '\n') {
+                try stdout.writeByte('\n');
+            }
+            try stdout.flush();
+            if (!report.passed) {
+                problem.* = try std.fmt.allocPrint(
+                    arena,
+                    "eval suite \"{s}\" failed: {d}/{d} cases failed",
+                    .{ report.suite, report.failed_cases, report.total_cases },
+                );
+                return error.Reported;
+            }
+        },
         .worker => unreachable,
     }
 }
 
+fn resolveSuiteWorkflowPath(arena: Allocator, suite_path: []const u8, wf_rel: []const u8) Allocator.Error![]const u8 {
+    if (wf_rel.len > 0 and (wf_rel[0] == '/' or wf_rel[0] == '\\')) return wf_rel;
+    if (wf_rel.len >= 3 and std.ascii.isAlphabetic(wf_rel[0]) and wf_rel[1] == ':' and (wf_rel[2] == '/' or wf_rel[2] == '\\')) {
+        return wf_rel;
+    }
+    const sep_idx = std.mem.lastIndexOfAny(u8, suite_path, "/\\") orelse return wf_rel;
+    if (sep_idx == 0) return std.fmt.allocPrint(arena, "{c}{s}", .{ suite_path[0], wf_rel });
+    return std.fmt.allocPrint(arena, "{s}{c}{s}", .{ suite_path[0..sep_idx], suite_path[sep_idx], wf_rel });
+}
+
 fn reported(err: anytype) (@TypeOf(err) || error{Reported}) {
-    return if (err == error.InvalidWorkflow or err == error.InvalidCheckpoint) error.Reported else err;
+    return if (err == error.InvalidWorkflow or err == error.InvalidCheckpoint or err == error.InvalidSuite) error.Reported else err;
+}
+
+fn evalUntilSignal(
+    arena: Allocator,
+    io: Io,
+    engine: Engine,
+    wf: workflow.Workflow,
+    suite: eval_runner.Suite,
+    problem: *[]const u8,
+) !eval_runner.SuiteReport {
+    const Event = union(enum) { eval: eval_runner.Error!eval_runner.SuiteReport, signal: void };
+    var buffer: [2]Event = undefined;
+    var select: Io.Select(Event) = .init(io, &buffer);
+    defer select.cancelDiscard();
+
+    try signals.install();
+    try select.concurrent(.signal, signals.wait, .{io});
+    try select.concurrent(.eval, eval_runner.runNative, .{ arena, io, engine, wf, suite, problem });
+    var event: ?Event = try select.await();
+    while (event) |e| : (event = select.cancel()) switch (e) {
+        .eval => |result| return result,
+        .signal => {},
+    };
+    unreachable;
 }
 
 /// Runs the workflow, canceling it on SIGINT or SIGTERM.
@@ -769,6 +853,37 @@ test "parses arguments" {
     try std.testing.expectEqual(2, wrk.allow_origins.len);
     try std.testing.expectEqualStrings("http://localhost:8080", wrk.allow_origins[0]);
 
+    const ev_default = Args.parse(a, &.{ "eval", "suite.eval.yaml" }).?;
+    try std.testing.expectEqual(.eval, ev_default.command);
+    try std.testing.expectEqual(.text, ev_default.eval_format);
+    try std.testing.expectEqual(@as(?[]const u8, null), ev_default.workflow_path);
+    try std.testing.expectEqualStrings("suite.eval.yaml", ev_default.path);
+
+    const ev_full = Args.parse(a, &.{
+        "eval",
+        "-format",
+        "json",
+        "-workflow",
+        "examples/hybrid.yaml",
+        "--concurrency=2",
+        "-worker",
+        "ws://127.0.0.1:7070",
+        "-worker-auth-env=DAGOBERT_WORKER_TOKEN",
+        "examples/hybrid.eval.yaml",
+    }).?;
+    try std.testing.expectEqual(.eval, ev_full.command);
+    try std.testing.expectEqual(.json, ev_full.eval_format);
+    try std.testing.expectEqualStrings("examples/hybrid.yaml", ev_full.workflow_path.?);
+    try std.testing.expectEqual(2, ev_full.concurrency);
+    try std.testing.expectEqual(1, ev_full.workers.len);
+    try std.testing.expectEqualStrings("DAGOBERT_WORKER_TOKEN", ev_full.worker_auth_env.?);
+    try std.testing.expectEqualStrings("examples/hybrid.eval.yaml", ev_full.path);
+
+    try std.testing.expectEqualStrings("w.yaml", try resolveSuiteWorkflowPath(a, "suite.eval.yaml", "w.yaml"));
+    try std.testing.expectEqualStrings("examples/w.yaml", try resolveSuiteWorkflowPath(a, "examples/suite.eval.yaml", "w.yaml"));
+    try std.testing.expectEqualStrings("/abs/w.yaml", try resolveSuiteWorkflowPath(a, "examples/suite.eval.yaml", "/abs/w.yaml"));
+    try std.testing.expectEqualStrings("/w.yaml", try resolveSuiteWorkflowPath(a, "/suite.eval.yaml", "w.yaml"));
+
     for ([_][]const []const u8{
         &.{},                                        &.{"nope"},
         &.{"run"},                                   &.{ "run", "a", "b" },
@@ -783,5 +898,8 @@ test "parses arguments" {
         &.{ "validate", "-outputs-only", "w.yaml" }, &.{ "graph", "-format", "xml", "w.yaml" },
         &.{ "run", "-format", "dot", "w.yaml" },     &.{ "plan", "-format", "mermaid", "w.yaml" },
         &.{ "plan", "-checkpoint", "c", "w.yaml" },  &.{ "plan", "-outputs-only", "w.yaml" },
+        &.{"eval"},                                  &.{ "eval", "-format", "mermaid", "s.yaml" },
+        &.{ "eval", "-workflow=", "s.yaml" },        &.{ "run", "-workflow", "w.yaml", "s.yaml" },
+        &.{ "eval", "-concurrency", "0", "s.yaml" }, &.{ "eval", "-input", "k=v", "s.yaml" },
     }) |argv| try std.testing.expectEqual(null, Args.parse(a, argv));
 }

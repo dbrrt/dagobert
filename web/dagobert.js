@@ -191,6 +191,40 @@ export class Dagobert {
   }
 
   /**
+   * Evaluates a declarative `.eval.yaml` offline test suite against a workflow YAML
+   * inside WASM using portable zero-hop built-ins and deterministic node `mocks`.
+   * Returns a structured `EvalSuiteReport` object by default, or a formatted `"text"`
+   * summary when `options === "text"` or `options?.format === "text"`.
+   */
+  eval(workflowYaml, suiteYaml, options = {}) {
+    if (typeof this.#exports.dagobert_eval !== "function") {
+      throw new DagobertError("dagobert.wasm is missing dagobert_eval");
+    }
+    let optsStr = "";
+    if (typeof options === "string") {
+      optsStr = options;
+    } else if (options && typeof options === "object") {
+      const wireOpts = {};
+      if (options.format !== undefined) wireOpts.format = options.format;
+      if (Object.keys(wireOpts).length > 0) {
+        optsStr = JSON.stringify(wireOpts);
+      }
+    }
+    return this.#withEncoded(workflowYaml, (w) =>
+      this.#withEncoded(suiteYaml, (s) =>
+        this.#withEncoded(optsStr, (o) => {
+          const ok = this.#exports.dagobert_eval(w.ptr, w.len, s.ptr, s.len, o.ptr, o.len);
+          const payload = this.#readOutputJson();
+          if (!ok || !payload?.ok) {
+            throw new DagobertError(payload?.error ?? "Workflow evaluation failed");
+          }
+          return payload.format === "text" ? payload.output : payload.report;
+        }),
+      ),
+    );
+  }
+
+  /**
    * Executes a YAML workflow, running portable nodes (`template`, `json`, `guard`, `coalesce`,
    * `rank`, `switch`, `chunk`, `aggregate`) synchronously inside WASM and dispatching external
    * nodes through `WorkerPool`.

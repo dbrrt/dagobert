@@ -290,6 +290,51 @@ export interface RunOptions {
   onCheckpoint?: (checkpoint: NodeResult[]) => void;
 }
 
+export type EvalFormat = "json" | "text";
+
+export interface EvalOptions {
+  format?: EvalFormat;
+}
+
+export interface EvalAssertionFailure {
+  kind: string;
+  target?: string;
+  pointer?: string;
+  expected: string;
+  actual: string;
+  message: string;
+}
+
+export interface EvalCaseReport {
+  name: string;
+  passed: boolean;
+  succeeded: boolean;
+  duration_us: number;
+  failed: number;
+  skipped: number;
+  condition_skipped: number;
+  cached: number;
+  budget_exceeded: string | null;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  outputs: Record<string, string>;
+  results: NodeResult[];
+  failures: EvalAssertionFailure[];
+}
+
+export interface EvalSuiteReport {
+  suite: string;
+  workflow: string;
+  share_cache: boolean;
+  passed: boolean;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  duration_us: number;
+  cases: EvalCaseReport[];
+}
+
 export class Dagobert {
   static load(
     source: string | URL | Response | BufferSource | WebAssembly.Module,
@@ -298,6 +343,16 @@ export class Dagobert {
   graph(yaml: string, options?: GraphFormat | GraphOptions): string;
   plan(yaml: string, options: "text" | (PlanOptions & { format: "text" })): string;
   plan(yaml: string, options?: "json" | (PlanOptions & { format?: "json" })): ExecutionPlan;
+  eval(
+    workflowYaml: string,
+    suiteYaml: string,
+    options: "text" | (EvalOptions & { format: "text" }),
+  ): string;
+  eval(
+    workflowYaml: string,
+    suiteYaml: string,
+    options?: "json" | (EvalOptions & { format?: "json" }),
+  ): EvalSuiteReport;
   run(yaml: string, options?: RunOptions): Promise<Report>;
 }
 

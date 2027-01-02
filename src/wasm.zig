@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Cache = @import("Cache.zig");
 const dag = @import("dag.zig");
+const eval_runner = @import("eval_runner.zig");
 const Executor = @import("Executor.zig");
 const graph_export = @import("graph_export.zig");
 const plan_export = @import("plan_export.zig");
@@ -602,6 +603,82 @@ pub export fn dagobert_plan(
         .ok = true,
         .format = @tagName(format),
         .plan = plan,
+        .output = rendered,
+    });
+}
+
+/// Evaluates an offline `.eval.yaml` suite against a YAML workflow inside WASM
+/// using portable zero-hop built-ins and deterministic per-case `mocks`.
+pub export fn dagobert_eval(
+    wf_ptr: [*]const u8,
+    wf_len: usize,
+    suite_ptr: [*]const u8,
+    suite_len: usize,
+    opts_ptr: ?[*]const u8,
+    opts_len: usize,
+) u32 {
+    var arena: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var diag: []const u8 = "";
+    var format: eval_runner.Format = .json;
+
+    if (opts_ptr != null and opts_len > 0) {
+        const raw = std.mem.trim(u8, opts_ptr.?[0..opts_len], &std.ascii.whitespace);
+        if (raw.len > 0) {
+            if (raw[0] == '{') {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch {
+                    return failJson("eval options must be valid JSON");
+                };
+                if (parsed != .object) return failJson("eval options must be a JSON object");
+                for (parsed.object.keys()) |key| {
+                    if (std.mem.eql(u8, key, "format")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            if (v != .string) return failJson("\"format\" must be \"text\" or \"json\"");
+                            format = eval_runner.parseFormat(v.string) orelse
+                                return failJson("\"format\" must be \"text\" or \"json\"");
+                        }
+                    } else {
+                        const msg = std.fmt.allocPrint(a, "unknown eval option \"{s}\"", .{key}) catch return failJson("out of memory");
+                        return failJson(msg);
+                    }
+                }
+            } else {
+                format = eval_runner.parseFormat(raw) orelse
+                    return failJson("\"format\" must be \"text\" or \"json\"");
+            }
+        }
+    }
+
+    const wf_bytes = wf_ptr[0..wf_len];
+    if (!std.unicode.utf8ValidateSlice(wf_bytes)) {
+        return failJson("workflow YAML is not valid UTF-8");
+    }
+    const suite_bytes = suite_ptr[0..suite_len];
+    if (!std.unicode.utf8ValidateSlice(suite_bytes)) {
+        return failJson("eval suite YAML is not valid UTF-8");
+    }
+
+    const wf = workflow.parse(a, wf_bytes, &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const suite = eval_runner.parseSuite(a, suite_bytes, &diag) catch |err| switch (err) {
+        error.InvalidSuite => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const report = eval_runner.runPortable(a, wf, suite, &diag) catch |err| switch (err) {
+        error.InvalidSuite, error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const rendered = eval_runner.render(a, report, format) catch return failJson("out of memory");
+
+    return okJson(a, .{
+        .ok = true,
+        .format = @tagName(format),
+        .report = report,
         .output = rendered,
     });
 }
@@ -2311,4 +2388,216 @@ test "wasm executes zero-hop aggregate flatten, stats, and vote" {
     try testing.expectEqualStrings("3", outs.get("unique_count").?.string);
     try testing.expectEqualStrings("0.6", outs.get("mean_score").?.string);
     try testing.expectEqualStrings("ship", outs.get("winner").?.string);
+}
+
+test "dagobert_eval runs mocked LLM + zero-hop chunk/rank/aggregate suite in json and text formats" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-eval-rag
+        \\budget:
+        \\  max_total_tokens: 400
+        \\inputs:
+        \\  query:
+        \\    type: string
+        \\outputs:
+        \\  answer:
+        \\    node: synth
+        \\    pointer: /answer
+        \\    default: "no-match"
+        \\  top_score:
+        \\    node: stats
+        \\    pointer: /max
+        \\nodes:
+        \\  - id: split
+        \\    type: chunk
+        \\    with:
+        \\      text: "# Budgets\nToken budgets guard runs.\n\n# WASM\nPortable built-ins run zero-hop."
+        \\      strategy: markdown
+        \\      max_chars: 120
+        \\  - id: lex
+        \\    type: rank
+        \\    depends_on: [split]
+        \\    with:
+        \\      metric: bm25
+        \\      query: "{{inputs.query}}"
+        \\      candidates_from: split
+        \\      top_k: 2
+        \\  - id: stats
+        \\    type: aggregate
+        \\    depends_on: [lex]
+        \\    with:
+        \\      op: stats
+        \\      from: lex
+        \\      value_pointer: /score
+        \\  - id: synth
+        \\    type: llm
+        \\    cache: true
+        \\    depends_on: [lex, stats]
+        \\    when:
+        \\      node: stats
+        \\      pointer: /max
+        \\      gt: 0.0
+        \\    with:
+        \\      provider: openai
+        \\      model: gpt-4o-mini
+        \\      prompt: "Answer {{inputs.query}} from {{lex}}"
+    ;
+
+    const passing_suite =
+        \\name: rag-check
+        \\share_cache: true
+        \\cases:
+        \\  - name: hit
+        \\    inputs:
+        \\      query: "Token budgets"
+        \\    mocks:
+        \\      synth:
+        \\        output:
+        \\          answer: "Budgets enforce hard caps."
+        \\        usage:
+        \\          model: gpt-4o-mini
+        \\          input_tokens: 80
+        \\          output_tokens: 20
+        \\    expect:
+        \\      succeeded: true
+        \\      max_total_tokens: 100
+        \\      outputs:
+        \\        answer:
+        \\          contains: "hard caps"
+        \\        top_score:
+        \\          gt: 0.0
+        \\  - name: cached-hit
+        \\    inputs:
+        \\      query: "Token budgets"
+        \\    mocks:
+        \\      synth:
+        \\        failure: "must not run on cache hit"
+        \\    expect:
+        \\      succeeded: true
+        \\      max_total_tokens: 0
+        \\      outputs:
+        \\        answer: "Budgets enforce hard caps."
+        \\  - name: miss-fallback
+        \\    inputs:
+        \\      query: "zzzz_unknown"
+        \\    expect:
+        \\      succeeded: true
+        \\      node_status:
+        \\        synth: skipped
+        \\      outputs:
+        \\        answer: "no-match"
+    ;
+
+    // Default (JSON) mode
+    try testing.expectEqual(
+        @as(u32, 1),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, passing_suite.ptr, passing_suite.len, null, 0),
+    );
+    const json_payload = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(json_payload.object.get("ok").?.bool);
+    try testing.expectEqualStrings("json", json_payload.object.get("format").?.string);
+    const rep = json_payload.object.get("report").?.object;
+    try testing.expect(rep.get("passed").?.bool);
+    try testing.expectEqual(@as(i64, 3), rep.get("total_cases").?.integer);
+    try testing.expectEqual(@as(i64, 3), rep.get("passed_cases").?.integer);
+    try testing.expectEqual(@as(i64, 0), rep.get("failed_cases").?.integer);
+
+    // Text mode via options object
+    const text_opts = "{\"format\":\"text\"}";
+    try testing.expectEqual(
+        @as(u32, 1),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, passing_suite.ptr, passing_suite.len, text_opts.ptr, text_opts.len),
+    );
+    const text_payload = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("text", text_payload.object.get("format").?.string);
+    const text_out = text_payload.object.get("output").?.string;
+    try testing.expect(std.mem.indexOf(u8, text_out, "[PASS] hit") != null);
+    try testing.expect(std.mem.indexOf(u8, text_out, "result: PASS") != null);
+
+    // Failing expectation returns ok=1 with report.passed=false
+    const failing_suite =
+        \\name: failing-rag
+        \\cases:
+        \\  - name: bad-expectation
+        \\    inputs:
+        \\      query: "Token budgets"
+        \\    mocks:
+        \\      synth:
+        \\        output:
+        \\          answer: "wrong"
+        \\    expect:
+        \\      outputs:
+        \\        answer: "expected-something-else"
+    ;
+    try testing.expectEqual(
+        @as(u32, 1),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, failing_suite.ptr, failing_suite.len, null, 0),
+    );
+    const fail_rep_payload = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(fail_rep_payload.object.get("ok").?.bool);
+    const fail_rep = fail_rep_payload.object.get("report").?.object;
+    try testing.expect(!fail_rep.get("passed").?.bool);
+    try testing.expectEqual(@as(i64, 1), fail_rep.get("failed_cases").?.integer);
+}
+
+test "dagobert_eval reports malformed YAML, invalid UTF-8, bad options, and missing mocks via failJson" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const valid_wf =
+        \\name: ext-wf
+        \\nodes:
+        \\  - id: ask
+        \\    type: llm
+        \\    with:
+        \\      provider: openai
+        \\      model: gpt-4o-mini
+        \\      prompt: "hi"
+    ;
+
+    // Missing mock for external node `ask`
+    const unmocked_suite =
+        \\cases:
+        \\  - name: missing-mock
+        \\    expect:
+        \\      succeeded: true
+    ;
+    try testing.expectEqual(
+        @as(u32, 0),
+        dagobert_eval(valid_wf.ptr, valid_wf.len, unmocked_suite.ptr, unmocked_suite.len, null, 0),
+    );
+    const err1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(!err1.object.get("ok").?.bool);
+    try testing.expect(std.mem.indexOf(u8, err1.object.get("error").?.string, "requires a \"mocks\" entry") != null);
+
+    // Malformed suite YAML
+    const bad_suite = "cases: [unclosed";
+    try testing.expectEqual(
+        @as(u32, 0),
+        dagobert_eval(valid_wf.ptr, valid_wf.len, bad_suite.ptr, bad_suite.len, null, 0),
+    );
+    const err2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(!err2.object.get("ok").?.bool);
+
+    // Invalid UTF-8 bytes
+    const bad_utf8 = [_]u8{ 0xff, 0xfe, 0xfd };
+    try testing.expectEqual(
+        @as(u32, 0),
+        dagobert_eval(&bad_utf8, bad_utf8.len, unmocked_suite.ptr, unmocked_suite.len, null, 0),
+    );
+    const err3 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("workflow YAML is not valid UTF-8", err3.object.get("error").?.string);
+
+    // Invalid format option
+    const bad_opts = "{\"format\":\"xml\"}";
+    try testing.expectEqual(
+        @as(u32, 0),
+        dagobert_eval(valid_wf.ptr, valid_wf.len, unmocked_suite.ptr, unmocked_suite.len, bad_opts.ptr, bad_opts.len),
+    );
+    const err4 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(std.mem.indexOf(u8, err4.object.get("error").?.string, "format") != null);
 }
