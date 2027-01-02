@@ -11,7 +11,7 @@ mutex: Io.Mutex = .init,
 
 pub const discard: Logger = .{ .writer = null };
 
-pub const Level = enum { INFO, ERROR };
+pub const Level = enum { INFO, WARN, ERROR };
 
 /// `fields` is a struct whose field names become keys. Strings are quoted when
 /// needed, so a logged value cannot forge other fields or lines.
@@ -43,6 +43,8 @@ fn writeLine(w: *Io.Writer, now: Io.Timestamp, level: Level, message: []const u8
         const value = @field(fields, field.name);
         if (field.type == Io.Duration)
             try w.print("{f}", .{value})
+        else if (field.type == bool)
+            try w.writeAll(if (value) "true" else "false")
         else if (@typeInfo(field.type) == .int or @typeInfo(field.type) == .comptime_int)
             try w.print("{d}", .{value})
         else
@@ -68,9 +70,10 @@ test "quotes values" {
     try writeLine(&w, .fromNanoseconds(1_700_000_000_123 * std.time.ns_per_ms), .ERROR, "node failed", .{
         .node = @as([]const u8, "a"),
         .duration = Io.Duration.fromMilliseconds(5),
+        .auth = true,
         .@"error" = @as([]const u8, "x\nlevel=INFO \"y\""),
     });
     try std.testing.expectEqualStrings(
-        \\time=2023-11-14T22:13:20.123Z level=ERROR msg="node failed" node=a duration=5ms error="x\nlevel=INFO \"y\""
+        \\time=2023-11-14T22:13:20.123Z level=ERROR msg="node failed" node=a duration=5ms auth=true error="x\nlevel=INFO \"y\""
     ++ "\n", w.buffered());
 }

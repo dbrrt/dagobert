@@ -1,0 +1,71 @@
+# Demonstrates per-node timeouts, exponential backoff retries, Anthropic SSE
+# streaming, and post-generation structured JSON schema verification.
+#
+# Validate offline (zero network or secrets needed):
+#   ./bin/dagobert validate examples/resilient-pipeline.yaml
+#
+# Run with incremental crash-safe checkpointing:
+#   ANTHROPIC_API_KEY=... ./bin/dagobert run \
+#     -checkpoint run.cp.json examples/resilient-pipeline.yaml
+name: resilient-pipeline
+nodes:
+  - id: brief
+    type: template
+    with:
+      template: "Analyze service '{{vars.service}}' targeting {{vars.slo}} availability."
+      vars:
+        service: dagobert-worker-pool
+        slo: "99.95%"
+
+  - id: analyze
+    type: llm
+    depends_on: [brief]
+    timeout_ms: 15000
+    retry:
+      max_attempts: 3
+      backoff_ms: 250
+      max_backoff_ms: 2000
+    with:
+      provider: anthropic
+      model: claude-3-5-haiku-latest
+      api_key_env: ANTHROPIC_API_KEY
+      system: "Return only valid JSON matching the requested schema."
+      prompt: "{{brief}}"
+      max_tokens: 512
+      temperature: 0.1
+      stream: true
+      response_format:
+        type: json_schema
+        name: resilience_assessment
+        required: [service, risk_level, actions]
+        schema:
+          type: object
+          required: [service, risk_level, actions]
+          properties:
+            service:
+              type: string
+            risk_level:
+              type: string
+            actions:
+              type: array
+
+  - id: risk_level
+    type: json
+    depends_on: [analyze]
+    with:
+      from: analyze
+      pointer: /risk_level
+
+  - id: verify
+    type: guard
+    depends_on: [analyze]
+    with:
+      not_empty: true
+      format: json_object
+      forbid: ["api_key", "Bearer "]
+
+  - id: summary
+    type: template
+    depends_on: [risk_level, verify]
+    with:
+      template: "Risk={{risk_level}} | Payload={{verify}}"

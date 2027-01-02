@@ -13,12 +13,21 @@ pub const Engine = @import("Engine.zig");
 pub const protocol = @import("protocol.zig");
 pub const ws = @import("ws.zig");
 pub const Worker = @import("Worker.zig");
+pub const WorkerClient = @import("WorkerClient.zig");
 pub const http_transport = @import("http_transport.zig");
+pub const graph_export = @import("graph_export.zig");
+pub const plan_export = @import("plan_export.zig");
+pub const Trace = @import("Trace.zig");
+pub const Cache = @import("Cache.zig");
 
 pub const executors = struct {
     pub const template = @import("executor/template.zig");
     pub const json = @import("executor/json.zig");
     pub const guard = @import("executor/guard.zig");
+    pub const coalesce = @import("executor/coalesce.zig");
+    pub const rank = @import("executor/rank.zig");
+    pub const @"switch" = @import("executor/switch.zig");
     pub const http = @import("executor/http.zig");
+    pub const embed = @import("executor/embed.zig");
     pub const llm = @import("executor/llm.zig");
 };

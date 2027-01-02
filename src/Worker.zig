@@ -20,6 +20,10 @@ capabilities: []const []const u8,
 concurrency: usize = 4,
 logger: *Logger,
 max_message_bytes: usize = ws.default_max_message_bytes,
+expected_token: ?[]const u8 = null,
+allowed_origins: []const []const u8 = &.{},
+heartbeat_interval_ms: u64 = 30_000,
+pong_timeout_ms: u64 = 90_000,
 
 /// Listens for WebSocket worker connections on `host:port` (e.g. `127.0.0.1:7070`)
 /// until canceled.
@@ -64,6 +68,22 @@ pub fn parseListenAddress(arena: Allocator, spec: []const u8, diag: *[]const u8)
     };
 }
 
+/// Performs the server HTTP WebSocket upgrade handshake enforcing `w.expected_token`
+/// and `w.allowed_origins`.
+pub fn acceptConnection(w: Worker, reader: *Io.Reader, writer: *Io.Writer) ws.HandshakeError!void {
+    return ws.acceptHandshakeOptions(reader, writer, .{
+        .expected_token = w.expected_token,
+        .allowed_origins = w.allowed_origins,
+    });
+}
+
+/// Upgrades a raw HTTP stream to WebSocket (enforcing auth/origin checks) and
+/// serves multiplexed requests until disconnect or cancelation.
+pub fn serveConnection(w: Worker, io: Io, reader: *Io.Reader, writer: *Io.Writer) ws.HandshakeError!void {
+    try w.acceptConnection(reader, writer);
+    w.serveWebSocket(io, reader, writer);
+}
+
 fn handleStream(w: Worker, io: Io, stream: Io.net.Stream) void {
     defer stream.close(io);
     var rbuf: [8192]u8 = undefined;
@@ -71,8 +91,7 @@ fn handleStream(w: Worker, io: Io, stream: Io.net.Stream) void {
     var reader = stream.reader(io, &rbuf);
     var writer = stream.writer(io, &wbuf);
 
-    ws.acceptHandshake(&reader.interface, &writer.interface) catch return;
-    w.serveWebSocket(io, &reader.interface, &writer.interface);
+    w.serveConnection(io, &reader.interface, &writer.interface) catch return;
 }
 
 const Outbox = struct {
@@ -142,7 +161,29 @@ const ActiveRegistry = struct {
     }
 };
 
-/// Serves an already-upgraded WebSocket stream until EOF, close frame, or cancelation.
+const Liveness = struct {
+    mutex: Io.Mutex = .init,
+    last_seen: Io.Timestamp,
+
+    fn touch(l: *Liveness, io: Io) void {
+        const prot = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prot);
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        l.last_seen = .now(io, .awake);
+    }
+
+    fn elapsedMs(l: *Liveness, io: Io) u64 {
+        const prot = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prot);
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        return @intCast(@max(0, l.last_seen.untilNow(io, .awake).toMilliseconds()));
+    }
+};
+
+/// Serves an already-upgraded WebSocket stream until EOF, close frame, dead-peer
+/// heartbeat timeout, or cancelation.
 pub fn serveWebSocket(w: Worker, io: Io, reader: *Io.Reader, writer: *Io.Writer) void {
     std.debug.assert(w.concurrency > 0);
     const gpa = std.heap.smp_allocator;
@@ -166,15 +207,72 @@ pub fn serveWebSocket(w: Worker, io: Io, reader: *Io.Reader, writer: *Io.Writer)
         } });
     }
 
+    var liveness: Liveness = .{ .last_seen = .now(io, .awake) };
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
 
+    if (w.heartbeat_interval_ms == 0) {
+        w.readLoop(io, gpa, reader, &tasks, &permits, &registry, &outbox, &liveness);
+        return;
+    }
+
+    const LoopEvent = union(enum) {
+        reader_done: void,
+        dead_peer: void,
+    };
+    var buf: [2]LoopEvent = undefined;
+    var select: Io.Select(LoopEvent) = .init(io, &buf);
+    defer select.cancelDiscard();
+
+    select.concurrent(.reader_done, readLoop, .{
+        w,
+        io,
+        gpa,
+        reader,
+        &tasks,
+        &permits,
+        &registry,
+        &outbox,
+        &liveness,
+    }) catch return;
+    select.concurrent(.dead_peer, heartbeatLoop, .{ w, io, &outbox, &liveness }) catch {
+        _ = select.await() catch {};
+        return;
+    };
+
+    var ev: ?LoopEvent = select.await() catch null;
+    while (ev != null) : (ev = select.cancel()) {}
+}
+
+fn heartbeatLoop(w: Worker, io: Io, outbox: *Outbox, liveness: *Liveness) void {
+    while (true) {
+        io.sleep(.fromMilliseconds(@intCast(w.heartbeat_interval_ms)), .awake) catch return;
+        if (w.pong_timeout_ms > 0 and liveness.elapsedMs(io) >= w.pong_timeout_ms) {
+            outbox.send(io, .close, "");
+            return;
+        }
+        outbox.send(io, .ping, "hb");
+    }
+}
+
+fn readLoop(
+    w: Worker,
+    io: Io,
+    gpa: Allocator,
+    reader: *Io.Reader,
+    tasks: *Io.Group,
+    permits: *Io.Queue(u8),
+    registry: *ActiveRegistry,
+    outbox: *Outbox,
+    liveness: *Liveness,
+) void {
     while (true) {
         var msg_arena: std.heap.ArenaAllocator = .init(gpa);
         const frame = ws.readMessage(msg_arena.allocator(), reader, w.max_message_bytes) catch {
             msg_arena.deinit();
             break;
         };
+        liveness.touch(io);
 
         switch (frame) {
             .close => |payload| {
@@ -211,7 +309,7 @@ pub fn serveWebSocket(w: Worker, io: Io, reader: *Io.Reader, writer: *Io.Writer)
                         msg_arena.deinit();
                     },
                     .submit => |sub| {
-                        w.dispatchSubmit(io, gpa, &tasks, &permits, &registry, &outbox, msg_arena, sub);
+                        w.dispatchSubmit(io, gpa, tasks, permits, registry, outbox, msg_arena, sub);
                     },
                 }
             },
@@ -381,13 +479,53 @@ fn executeWithPermit(
         }
     };
     var stream_ctx: StreamCtx = .{ .io = io, .outbox = outbox, .req_id = sub.id };
-
-    return executor.execute(exec_arena, io, .{
+    const req: Executor.Request = .{
         .node_id = sub.node_id,
         .with = sub.with,
         .inputs = sub.inputs,
+        .workflow_inputs = sub.workflow_inputs,
         .on_chunk = .{ .ptr = &stream_ctx, .writeFn = StreamCtx.onChunk },
-    });
+    };
+
+    const tms = sub.timeout_ms orelse return executor.execute(exec_arena, io, req);
+
+    const Race = union(enum) {
+        done: Executor.ExecuteError!Executor.Outcome,
+        timeout: Io.Cancelable!void,
+    };
+    var buffer: [2]Race = undefined;
+    var select: Io.Select(Race) = .init(io, &buffer);
+    defer select.cancelDiscard();
+
+    select.concurrent(.timeout, sleepTimeout, .{ io, tms }) catch {
+        return executor.execute(exec_arena, io, req);
+    };
+    select.concurrent(.done, Executor.execute, .{ executor, exec_arena, io, req }) catch {
+        return .{ .failure = "cannot start task" };
+    };
+
+    var finished: ?(Executor.ExecuteError!Executor.Outcome) = null;
+    var timed_out = false;
+    var ev: ?Race = try select.await();
+    while (ev) |r| : (ev = select.cancel()) switch (r) {
+        .done => |res| {
+            if (!timed_out) finished = res;
+        },
+        .timeout => |res| {
+            if (res) |_| {
+                if (finished == null) timed_out = true;
+            } else |_| {}
+        },
+    };
+
+    if (timed_out) {
+        return .{ .failure = try std.fmt.allocPrint(exec_arena, "timed out after {d}ms", .{tms}) };
+    }
+    return finished orelse error.Canceled;
+}
+
+fn sleepTimeout(io: Io, ms: u64) Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
 }
 
 fn sendOutcome(
@@ -568,4 +706,171 @@ test "multiplexes streaming tasks and cancels individual in-flight requests over
     try ws.writeFrame(&cw.interface, .close, "", .{ 1, 2, 3, 4 });
     client_out.close(io);
     srv_future.await(io);
+}
+
+test "enforces per-task timeout_ms, bearer auth handshake, and heartbeat pings" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const MockExec = struct {
+        fn validate(_: ?*const anyopaque, _: Allocator, _: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+            return null;
+        }
+        fn execute(_: ?*const anyopaque, _: Allocator, task_io: Io, req: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            if (std.mem.eql(u8, req.node_id, "hung")) {
+                try task_io.sleep(.fromSeconds(60), .awake);
+                return .{ .output = "never" };
+            }
+            return .{ .output = "fast-ok" };
+        }
+    };
+
+    var executors = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{.{
+            "mock",
+            .{ .ptr = null, .vtable = &.{ .validate = MockExec.validate, .execute = MockExec.execute } },
+        }},
+        testing.allocator,
+    );
+    defer executors.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const worker: Worker = .{
+        .executors = executors,
+        .capabilities = &.{"mock"},
+        .concurrency = 2,
+        .logger = &logger,
+        .expected_token = "tok-123",
+        .allowed_origins = &.{"http://localhost:8080"},
+        .heartbeat_interval_ms = 25,
+        .pong_timeout_ms = 0, // ping active, timeout disabled for this test
+    };
+
+    // 1. Bad token rejected with 401 before WebSocket upgrade.
+    {
+        var c2s: [2]std.c.fd_t = undefined;
+        var s2c: [2]std.c.fd_t = undefined;
+        try testing.expectEqual(0, std.c.pipe(&c2s));
+        try testing.expectEqual(0, std.c.pipe(&s2c));
+
+        const server_in: Io.File = .{ .handle = c2s[0], .flags = .{ .nonblocking = false } };
+        const client_out: Io.File = .{ .handle = c2s[1], .flags = .{ .nonblocking = false } };
+        const client_in: Io.File = .{ .handle = s2c[0], .flags = .{ .nonblocking = false } };
+        const server_out: Io.File = .{ .handle = s2c[1], .flags = .{ .nonblocking = false } };
+        defer server_in.close(io);
+        defer client_in.close(io);
+
+        const ServerAuthRunner = struct {
+            fn run(wrk: Worker, srv_io: Io, in_file: Io.File, out_file: Io.File) void {
+                defer out_file.close(srv_io);
+                var rbuf: [2048]u8 = undefined;
+                var wbuf: [2048]u8 = undefined;
+                var r = in_file.readerStreaming(srv_io, &rbuf);
+                var w = out_file.writerStreaming(srv_io, &wbuf);
+                wrk.serveConnection(srv_io, &r.interface, &w.interface) catch {};
+            }
+        };
+        var srv_fut = try io.concurrent(ServerAuthRunner.run, .{ worker, io, server_in, server_out });
+
+        var cr_buf: [2048]u8 = undefined;
+        var cw_buf: [2048]u8 = undefined;
+        var cr = client_in.readerStreaming(io, &cr_buf);
+        var cw = client_out.writerStreaming(io, &cw_buf);
+        try testing.expectError(error.Unauthorized, ws.clientHandshakeOptions(
+            &cr.interface,
+            &cw.interface,
+            "127.0.0.1:7070",
+            "/",
+            .{ .bearer_token = "wrong", .origin = "http://localhost:8080" },
+        ));
+        client_out.close(io);
+        srv_fut.await(io);
+    }
+
+    // 2. Valid token + allowed origin upgrades, sends ping frames, and enforces timeout_ms.
+    {
+        var c2s: [2]std.c.fd_t = undefined;
+        var s2c: [2]std.c.fd_t = undefined;
+        try testing.expectEqual(0, std.c.pipe(&c2s));
+        try testing.expectEqual(0, std.c.pipe(&s2c));
+
+        const server_in: Io.File = .{ .handle = c2s[0], .flags = .{ .nonblocking = false } };
+        const client_out: Io.File = .{ .handle = c2s[1], .flags = .{ .nonblocking = false } };
+        const client_in: Io.File = .{ .handle = s2c[0], .flags = .{ .nonblocking = false } };
+        const server_out: Io.File = .{ .handle = s2c[1], .flags = .{ .nonblocking = false } };
+        defer server_in.close(io);
+        defer client_in.close(io);
+
+        const ServerRunner = struct {
+            fn run(wrk: Worker, srv_io: Io, in_file: Io.File, out_file: Io.File) void {
+                defer out_file.close(srv_io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var r = in_file.readerStreaming(srv_io, &rbuf);
+                var w = out_file.writerStreaming(srv_io, &wbuf);
+                wrk.serveConnection(srv_io, &r.interface, &w.interface) catch {};
+            }
+        };
+        var srv_fut = try io.concurrent(ServerRunner.run, .{ worker, io, server_in, server_out });
+
+        var cr_buf: [4096]u8 = undefined;
+        var cw_buf: [4096]u8 = undefined;
+        var cr = client_in.readerStreaming(io, &cr_buf);
+        var cw = client_out.writerStreaming(io, &cw_buf);
+
+        try ws.clientHandshakeOptions(&cr.interface, &cw.interface, "127.0.0.1:7070", "/", .{
+            .bearer_token = "tok-123",
+            .origin = "http://localhost:8080",
+        });
+
+        var diag: []const u8 = "";
+        const ready_frame = try ws.readMessage(a, &cr.interface, ws.default_max_message_bytes);
+        const ready_msg = try protocol.decodeServer(a, ready_frame.text, &diag);
+        try testing.expectEqual(2, ready_msg.ready.concurrency);
+
+        try ws.writeClientText(&cw.interface, try protocol.encodeClient(a, .{
+            .submit = .{ .id = "t-hung", .node_id = "hung", .node_type = "mock", .timeout_ms = 40 },
+        }));
+        try ws.writeClientText(&cw.interface, try protocol.encodeClient(a, .{
+            .submit = .{ .id = "t-fast", .node_id = "fast", .node_type = "mock", .timeout_ms = 5000 },
+        }));
+
+        var got_hung = false;
+        var got_fast = false;
+        var saw_ping = false;
+        while (!got_hung or !got_fast) {
+            const frame = try ws.readMessage(a, &cr.interface, ws.default_max_message_bytes);
+            switch (frame) {
+                .ping => |p| {
+                    saw_ping = true;
+                    try ws.writeFrame(&cw.interface, .pong, p, .{ 1, 2, 3, 4 });
+                },
+                .text => |txt| {
+                    const msg = try protocol.decodeServer(a, txt, &diag);
+                    switch (msg) {
+                        .ack => {},
+                        .result => |res| {
+                            if (std.mem.eql(u8, res.id, "t-hung")) {
+                                try testing.expectEqualStrings("timed out after 40ms", res.failure.?);
+                                got_hung = true;
+                            } else if (std.mem.eql(u8, res.id, "t-fast")) {
+                                try testing.expectEqual(null, res.failure);
+                                try testing.expectEqualStrings("fast-ok", res.output);
+                                got_fast = true;
+                            }
+                        },
+                        else => return error.UnexpectedServerMessage,
+                    }
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_ping);
+
+        try ws.writeFrame(&cw.interface, .close, "", .{ 1, 2, 3, 4 });
+        client_out.close(io);
+        srv_fut.await(io);
+    }
 }

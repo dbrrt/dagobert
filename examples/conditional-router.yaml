@@ -1,0 +1,131 @@
+# Demonstrates typed workflow inputs, sans-I/O conditional routing (`when` with
+# RFC 6901 JSON Pointers), `join: any` diamond convergence, zero-hop `coalesce`,
+# and structured LLM function/tool calling (`tools` + `tool_choice`).
+#
+# Validate and inspect the DAG offline (zero network or secrets needed):
+#   ./bin/dagobert validate -input query="Check status of payment #4821" examples/conditional-router.yaml
+#   ./bin/dagobert graph -format mermaid examples/conditional-router.yaml
+#
+# Run with Chrome/Perfetto execution trace timeline export:
+#   OPENAI_API_KEY=... ./bin/dagobert run \
+#     -input query="Check status of payment #4821" \
+#     -input tier=auto \
+#     -trace router.trace.json \
+#     examples/conditional-router.yaml
+name: conditional-router
+inputs:
+  query:
+    type: string
+    required: true
+    description: User request to classify and route
+  tier:
+    type: string
+    default: auto
+    description: Routing override ("auto" or "deep")
+  max_results:
+    type: integer
+    default: 5
+    description: Maximum lookup records for tool calls
+
+nodes:
+  - id: classify
+    type: llm
+    timeout_ms: 10000
+    retry:
+      max_attempts: 2
+      backoff_ms: 200
+      max_backoff_ms: 1000
+    with:
+      provider: openai
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      system: "Classify the user query into route 'fast' or 'tool' and return JSON."
+      prompt: "Tier={{inputs.tier}} | Query: {{inputs.query}}"
+      temperature: 0.0
+      response_format:
+        type: json_schema
+        name: route_decision
+        required: [route, summary]
+        schema:
+          type: object
+          required: [route, summary]
+          properties:
+            route:
+              type: string
+            summary:
+              type: string
+
+  - id: fast_reply
+    type: template
+    depends_on: [classify]
+    when:
+      node: classify
+      pointer: /route
+      equals: fast
+    with:
+      template: '{"mode":"fast","query":"{{inputs.query}}","classification":{{classify}}}'
+
+  - id: tool_agent
+    type: llm
+    depends_on: [classify]
+    when:
+      node: classify
+      pointer: /route
+      equals: tool
+    timeout_ms: 15000
+    retry:
+      max_attempts: 3
+      backoff_ms: 250
+      max_backoff_ms: 2000
+    with:
+      provider: openai
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      prompt: "Resolve request (limit {{inputs.max_results}}): {{inputs.query}}"
+      stream: true
+      tool_choice: required
+      tools:
+        - name: lookup_order
+          description: Fetch live order or payment status by identifier
+          parameters:
+            type: object
+            required: [order_id]
+            properties:
+              order_id:
+                type: string
+              limit:
+                type: integer
+        - name: search_kb
+          description: Search operational runbooks and incident articles
+          parameters:
+            type: object
+            required: [topic]
+            properties:
+              topic:
+                type: string
+
+  - id: deep_override
+    type: template
+    depends_on: [classify]
+    when:
+      input: tier
+      equals: deep
+    with:
+      template: '{"mode":"deep_override","query":"{{inputs.query}}"}'
+
+  - id: selected
+    type: coalesce
+    depends_on: [deep_override, tool_agent, fast_reply]
+    join: any
+    with:
+      prefer: [deep_override, tool_agent, fast_reply]
+      default: '{"mode":"fallback"}'
+      format: json
+
+  - id: verified
+    type: guard
+    depends_on: [selected]
+    with:
+      not_empty: true
+      format: json_object
+      forbid: ["api_key", "Bearer "]

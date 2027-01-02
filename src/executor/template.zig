@@ -7,10 +7,15 @@
 
 const std = @import("std");
 const Executor = @import("../Executor.zig");
+const workflow = @import("../workflow.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const executor: Executor = .{ .vtable = &.{ .validate = validateVTable, .execute = executeVTable } };
+pub const executor: Executor = .{ .vtable = &.{
+    .validate = validateVTable,
+    .validateReferences = validateReferencesVTable,
+    .execute = executeVTable,
+} };
 
 pub fn validateConfig(arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     for (with.keys()) |key| {
@@ -60,7 +65,7 @@ pub fn eval(arena: Allocator, request: Executor.Request) Allocator.Error!Executo
         if (i + 1 < src.len and src[i] == '{' and src[i + 1] == '{') {
             const close = std.mem.indexOfPos(u8, src, i + 2, "}}").?; // Checked by validateConfig.
             const expr = std.mem.trim(u8, src[i + 2 .. close], &std.ascii.whitespace);
-            if (try lookup(arena, expr, request.inputs, vars)) |val| {
+            if (try lookup(arena, expr, request.inputs, request.workflow_inputs, vars)) |val| {
                 try out.appendSlice(arena, val);
             } else if (strict) {
                 return .{
@@ -76,6 +81,113 @@ pub fn eval(arena: Allocator, request: Executor.Request) Allocator.Error!Executo
 
     const rendered = if (trim) std.mem.trim(u8, out.items, &std.ascii.whitespace) else out.items;
     return .{ .output = rendered };
+}
+
+/// Renders a single strict template string against `inputs` and `workflow_inputs`.
+pub fn renderText(
+    arena: Allocator,
+    text: []const u8,
+    inputs: []const Executor.Input,
+    workflow_inputs: []const Executor.Input,
+) Allocator.Error!Executor.Outcome {
+    var m: std.json.ObjectMap = .empty;
+    try m.put(arena, "template", .{ .string = text });
+    return eval(arena, .{
+        .node_id = "tpl",
+        .with = m,
+        .inputs = inputs,
+        .workflow_inputs = workflow_inputs,
+    });
+}
+
+/// Validates upfront that placeholders in `src` resolve against declared workflow
+/// `inputs`, the node's `depends_on` list, or static `vars`.
+pub fn validateReferences(
+    arena: Allocator,
+    src: []const u8,
+    declared_inputs: []const workflow.InputSpec,
+    depends_on: []const []const u8,
+    vars: ?std.json.ObjectMap,
+    strict: bool,
+) Allocator.Error!?[]const u8 {
+    var i: usize = 0;
+    while (i < src.len) {
+        if (i + 2 < src.len and src[i] == '\\' and src[i + 1] == '{' and src[i + 2] == '{') {
+            i += 3;
+            continue;
+        }
+        if (i + 1 < src.len and src[i] == '{' and src[i + 1] == '{') {
+            const close = std.mem.indexOfPos(u8, src, i + 2, "}}") orelse return "template: unclosed \"{{\" placeholder";
+            const expr = std.mem.trim(u8, src[i + 2 .. close], &std.ascii.whitespace);
+            if (std.mem.eql(u8, expr, "inputs")) {
+                // Always valid.
+            } else if (std.mem.startsWith(u8, expr, "inputs.")) {
+                const key = expr["inputs.".len..];
+                if (workflow.findInputSpec(declared_inputs, key) == null and !containsStr(depends_on, key)) {
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "unknown template input \"{{{{{s}}}}}\": \"{s}\" is neither a declared workflow input nor in depends_on",
+                        .{ expr, key },
+                    );
+                }
+            } else if (std.mem.startsWith(u8, expr, "vars.")) {
+                const key = expr["vars.".len..];
+                const has_var = if (vars) |m| m.get(key) != null else false;
+                if (strict and !has_var) {
+                    return try std.fmt.allocPrint(arena, "unknown template variable \"{{{{{s}}}}}\"", .{expr});
+                }
+            } else if (strict) {
+                const has_dep = containsStr(depends_on, expr);
+                const has_wf_in = workflow.findInputSpec(declared_inputs, expr) != null;
+                const has_var = if (vars) |m| m.get(expr) != null else false;
+                if (!has_dep and !has_wf_in and !has_var) {
+                    return try std.fmt.allocPrint(
+                        arena,
+                        "unknown template reference \"{{{{{s}}}}}\": not in depends_on, workflow inputs, or vars",
+                        .{expr},
+                    );
+                }
+            }
+            i = close + 2;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Checks upfront that the placeholders in `template` can be resolved.
+pub fn validateConfigReferences(arena: Allocator, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
+    const vars: ?std.json.ObjectMap = if (with.get("vars")) |v| v.object else null;
+    const strict = if (with.get("strict")) |v| v.bool else true;
+    return validateReferences(arena, with.get("template").?.string, refs.inputs, refs.depends_on, vars, strict);
+}
+
+/// Checks the placeholders in each of `options` that is set to a string, for
+/// node types that render their options with `renderText`.
+pub fn validateOptionReferences(
+    arena: Allocator,
+    with: std.json.ObjectMap,
+    options: []const []const u8,
+    refs: Executor.References,
+) Allocator.Error!?[]const u8 {
+    for (options) |option| {
+        const value = with.get(option) orelse continue;
+        if (value != .string) continue;
+        if (try validateReferences(arena, value.string, refs.inputs, refs.depends_on, null, true)) |problem| return problem;
+    }
+    return null;
+}
+
+fn containsStr(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn validateReferencesVTable(_: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
+    return validateConfigReferences(arena, with, refs);
 }
 
 fn validateVTable(_: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8 {
@@ -110,21 +222,26 @@ fn lookup(
     arena: Allocator,
     expr: []const u8,
     inputs: []const Executor.Input,
+    workflow_inputs: []const Executor.Input,
     vars: ?std.json.ObjectMap,
 ) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, expr, "inputs")) {
         var obj: std.json.ObjectMap = .empty;
+        for (workflow_inputs) |wi| try obj.put(arena, wi.node, .{ .string = wi.output });
         for (inputs) |in| try obj.put(arena, in.node, .{ .string = in.output });
         return try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = obj }, .{});
     }
     if (std.mem.startsWith(u8, expr, "inputs.")) {
-        return findInput(inputs, expr["inputs.".len..]);
+        const key = expr["inputs.".len..];
+        if (findInput(workflow_inputs, key)) |val| return val;
+        return findInput(inputs, key);
     }
     if (std.mem.startsWith(u8, expr, "vars.")) {
         const map = vars orelse return null;
         return try formatVar(arena, map.get(expr["vars.".len..]) orelse return null);
     }
     if (findInput(inputs, expr)) |val| return val;
+    if (findInput(workflow_inputs, expr)) |val| return val;
     if (vars) |map| {
         if (map.get(expr)) |v| return try formatVar(arena, v);
     }
@@ -199,4 +316,39 @@ test "fails on missing placeholder in strict mode and validates syntax" {
     const non_strict = try eval(a, .{ .node_id = "p", .with = strict_with });
     try testing.expectEqual(null, non_strict.failure);
     try testing.expectEqualStrings("hi ", non_strict.output);
+}
+
+test "substitutes workflow_inputs and validates placeholder references upfront" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const declared: []const workflow.InputSpec = &.{
+        .{ .name = "topic", .type = .string },
+        .{ .name = "max_items", .type = .integer },
+    };
+
+    var with: std.json.ObjectMap = .empty;
+    try with.put(a, "template", .{ .string = "Topic={{inputs.topic}} ({{max_items}}) from {{fetch}}" });
+
+    try testing.expectEqual(null, try validateConfigReferences(a, with, .{ .inputs = declared, .depends_on = &.{"fetch"} }));
+    const outcome = try eval(a, .{
+        .node_id = "render",
+        .with = with,
+        .inputs = &.{.{ .node = "fetch", .output = "cache" }},
+        .workflow_inputs = &.{
+            .{ .node = "max_items", .output = "10" },
+            .{ .node = "topic", .output = "zig-0.16" },
+        },
+    });
+    try testing.expectEqual(null, outcome.failure);
+    try testing.expectEqualStrings("Topic=zig-0.16 (10) from cache", outcome.output);
+
+    // Undefined {{inputs.unknown}} is rejected upfront even when strict=false.
+    var bad_in: std.json.ObjectMap = .empty;
+    try bad_in.put(a, "template", .{ .string = "Hello {{inputs.unknown}}" });
+    try bad_in.put(a, "strict", .{ .bool = false });
+    const prob = try validateConfigReferences(a, bad_in, .{ .inputs = declared });
+    try testing.expect(prob != null);
+    try testing.expect(std.mem.indexOf(u8, prob.?, "inputs.unknown") != null);
 }

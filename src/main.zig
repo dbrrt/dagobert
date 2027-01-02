@@ -2,11 +2,17 @@
 //! WebSocket task worker.
 
 const std = @import("std");
+const Cache = @import("Cache.zig");
 const Engine = @import("Engine.zig");
 const Executor = @import("Executor.zig");
+const graph_export = @import("graph_export.zig");
+const http_transport = @import("http_transport.zig");
 const Logger = @import("Logger.zig");
+const plan_export = @import("plan_export.zig");
 const Scheduler = @import("Scheduler.zig");
+const Trace = @import("Trace.zig");
 const Worker = @import("Worker.zig");
+const WorkerClient = @import("WorkerClient.zig");
 const workflow = @import("workflow.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -17,7 +23,11 @@ const executors: std.StaticStringMap(Executor) = .initComptime(.{
     .{ "template", @import("executor/template.zig").executor },
     .{ "json", @import("executor/json.zig").executor },
     .{ "guard", @import("executor/guard.zig").executor },
+    .{ "coalesce", @import("executor/coalesce.zig").executor },
+    .{ "rank", @import("executor/rank.zig").executor },
+    .{ "switch", @import("executor/switch.zig").executor },
     .{ "http", @import("executor/http.zig").executor },
+    .{ "embed", @import("executor/embed.zig").executor },
     .{ "llm", @import("executor/llm.zig").executor },
 });
 
@@ -25,18 +35,24 @@ const safe_worker_executors: std.StaticStringMap(Executor) = .initComptime(.{
     .{ "template", @import("executor/template.zig").executor },
     .{ "json", @import("executor/json.zig").executor },
     .{ "guard", @import("executor/guard.zig").executor },
+    .{ "coalesce", @import("executor/coalesce.zig").executor },
+    .{ "rank", @import("executor/rank.zig").executor },
+    .{ "switch", @import("executor/switch.zig").executor },
     .{ "http", @import("executor/http.zig").executor },
+    .{ "embed", @import("executor/embed.zig").executor },
     .{ "llm", @import("executor/llm.zig").executor },
 });
 
-const all_capabilities: []const []const u8 = &.{ "shell", "template", "json", "guard", "http", "llm" };
-const safe_capabilities: []const []const u8 = &.{ "template", "json", "guard", "http", "llm" };
+const all_capabilities: []const []const u8 = &.{ "shell", "template", "json", "guard", "coalesce", "rank", "switch", "http", "embed", "llm" };
+const safe_capabilities: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "http", "embed", "llm" };
 
 const usage =
     \\usage:
-    \\  dagobert validate <workflow.yaml>
-    \\  dagobert run [-concurrency N] [-resume <checkpoint.json>] [-checkpoint <checkpoint.json>] <workflow.yaml>
-    \\  dagobert worker [-listen 127.0.0.1:7070] [-concurrency N] [-allow-shell]
+    \\  dagobert validate [-input k=v] [-inputs-json JSON] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
+    \\  dagobert run [-concurrency N] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-checkpoint <cp.json>] [-cache <cache.json>] [-outputs <outputs.json>] [-outputs-only] [-trace <trace.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
+    \\  dagobert graph [-format mermaid|dot|json] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
+    \\  dagobert plan [-format text|json] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-cache <cache.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
+    \\  dagobert worker [-listen 127.0.0.1:7070] [-concurrency N] [-allow-shell] [-auth-env VAR] [-allow-origin ORIGIN]
     \\
 ;
 
@@ -50,7 +66,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stderr = Io.File.stderr().writerStreaming(io, &stderr_buffer);
 
     const argv = try init.minimal.args.toSlice(arena);
-    const args = Args.parse(argv[@min(1, argv.len)..]) orelse {
+    const args = Args.parse(arena, argv[@min(1, argv.len)..]) orelse {
         try stderr.interface.writeAll(usage);
         try stderr.interface.flush();
         return 2;
@@ -66,21 +82,42 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+const CliInput = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 const Args = struct {
-    command: enum { validate, run, worker },
+    command: enum { validate, run, graph, plan, worker },
     concurrency: usize = 4,
     path: []const u8 = "",
     resume_path: ?[]const u8 = null,
     checkpoint_path: ?[]const u8 = null,
+    cache_path: ?[]const u8 = null,
+    outputs_path: ?[]const u8 = null,
+    outputs_only: bool = false,
+    trace_path: ?[]const u8 = null,
+    graph_format: graph_export.Format = .mermaid,
+    plan_format: plan_export.Format = .text,
     listen: []const u8 = "127.0.0.1:7070",
     allow_shell: bool = false,
+    auth_env: ?[]const u8 = null,
+    allow_origins: []const []const u8 = &.{},
+    workers: []const []const u8 = &.{},
+    worker_auth_env: ?[]const u8 = null,
+    cli_inputs: []const CliInput = &.{},
+    inputs_json: ?[]const u8 = null,
 
     /// Returns null if the usage is invalid.
-    fn parse(argv: []const []const u8) ?Args {
+    fn parse(arena: Allocator, argv: []const []const u8) ?Args {
         if (argv.len == 0) return null;
         var args: Args = .{
             .command = std.meta.stringToEnum(@FieldType(Args, "command"), argv[0]) orelse return null,
         };
+        var origins_list: std.ArrayList([]const u8) = .empty;
+        var workers_list: std.ArrayList([]const u8) = .empty;
+        var inputs_list: std.ArrayList(CliInput) = .empty;
+
         var i: usize = 1;
         while (i < argv.len and argv[i].len > 1 and argv[i][0] == '-') : (i += 1) {
             if (std.mem.eql(u8, argv[i], "--")) {
@@ -95,6 +132,11 @@ const Args = struct {
                 args.allow_shell = true;
                 continue;
             }
+            if (args.command == .run and std.mem.eql(u8, name, "outputs-only")) {
+                if (inline_value != null) return null;
+                args.outputs_only = true;
+                continue;
+            }
 
             const value = inline_value orelse value: {
                 i += 1;
@@ -104,19 +146,55 @@ const Args = struct {
             if ((args.command == .run or args.command == .worker) and std.mem.eql(u8, name, "concurrency")) {
                 args.concurrency = std.fmt.parseInt(usize, value, 10) catch return null;
                 if (args.concurrency == 0) return null;
-            } else if (args.command == .run and std.mem.eql(u8, name, "resume")) {
+            } else if ((args.command == .run or args.command == .plan) and std.mem.eql(u8, name, "resume")) {
                 if (value.len == 0) return null;
                 args.resume_path = value;
             } else if (args.command == .run and std.mem.eql(u8, name, "checkpoint")) {
                 if (value.len == 0) return null;
                 args.checkpoint_path = value;
+            } else if ((args.command == .run or args.command == .plan) and std.mem.eql(u8, name, "cache")) {
+                if (value.len == 0) return null;
+                args.cache_path = value;
+            } else if (args.command == .run and std.mem.eql(u8, name, "outputs")) {
+                if (value.len == 0) return null;
+                args.outputs_path = value;
+            } else if (args.command == .run and std.mem.eql(u8, name, "trace")) {
+                if (value.len == 0) return null;
+                args.trace_path = value;
+            } else if (args.command == .graph and std.mem.eql(u8, name, "format")) {
+                args.graph_format = graph_export.parseFormat(value) orelse return null;
+            } else if (args.command == .plan and std.mem.eql(u8, name, "format")) {
+                args.plan_format = plan_export.parseFormat(value) orelse return null;
             } else if (args.command == .worker and std.mem.eql(u8, name, "listen")) {
                 if (value.len == 0) return null;
                 args.listen = value;
+            } else if (args.command == .worker and std.mem.eql(u8, name, "auth-env")) {
+                if (value.len == 0) return null;
+                args.auth_env = value;
+            } else if (args.command == .worker and std.mem.eql(u8, name, "allow-origin")) {
+                if (value.len == 0) return null;
+                origins_list.append(arena, value) catch return null;
+            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan) and std.mem.eql(u8, name, "worker")) {
+                if (value.len == 0) return null;
+                workers_list.append(arena, value) catch return null;
+            } else if ((args.command == .run or args.command == .validate or args.command == .graph or args.command == .plan) and std.mem.eql(u8, name, "worker-auth-env")) {
+                if (value.len == 0) return null;
+                args.worker_auth_env = value;
+            } else if ((args.command == .run or args.command == .validate or args.command == .plan) and std.mem.eql(u8, name, "input")) {
+                const k, const v = std.mem.cutScalar(u8, value, '=') orelse return null;
+                if (k.len == 0) return null;
+                inputs_list.append(arena, .{ .key = k, .value = v }) catch return null;
+            } else if ((args.command == .run or args.command == .validate or args.command == .plan) and std.mem.eql(u8, name, "inputs-json")) {
+                if (value.len == 0) return null;
+                args.inputs_json = value;
             } else {
                 return null;
             }
         }
+
+        args.allow_origins = origins_list.items;
+        args.workers = workers_list.items;
+        args.cli_inputs = inputs_list.items;
 
         if (args.command == .worker) {
             if (i != argv.len) return null;
@@ -128,11 +206,63 @@ const Args = struct {
     }
 };
 
+fn resolveEnvToken(arena: Allocator, var_name: ?[]const u8, problem: *[]const u8) error{ Reported, OutOfMemory }!?[]const u8 {
+    const name = var_name orelse return null;
+    const val = http_transport.system.getenv(name) orelse {
+        problem.* = try std.fmt.allocPrint(arena, "environment variable \"{s}\" is not set", .{name});
+        return error.Reported;
+    };
+    if (val.len == 0) {
+        problem.* = try std.fmt.allocPrint(arena, "environment variable \"{s}\" must not be empty", .{name});
+        return error.Reported;
+    }
+    return val;
+}
+
+fn writeFileAtomic(
+    arena: Allocator,
+    io: Io,
+    dst_path: []const u8,
+    data: []const u8,
+    label: []const u8,
+    problem: *[]const u8,
+) error{ Reported, OutOfMemory }!void {
+    const tmp_path = try std.fmt.allocPrint(arena, "{s}.tmp", .{dst_path});
+
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = data }) catch |err| {
+        problem.* = try std.fmt.allocPrint(arena, "cannot write {s} {s}: {t}", .{ label, tmp_path, err });
+        return error.Reported;
+    };
+
+    const tmp_z = try arena.dupeZ(u8, tmp_path);
+    const dst_z = try arena.dupeZ(u8, dst_path);
+    if (std.c.rename(tmp_z.ptr, dst_z.ptr) != 0) {
+        problem.* = try std.fmt.allocPrint(arena, "cannot atomically rename {s} {s} -> {s}", .{ label, tmp_path, dst_path });
+        return error.Reported;
+    }
+}
+
+fn writeCheckpointAtomic(
+    arena: Allocator,
+    io: Io,
+    cpath: []const u8,
+    results: []const Engine.Result,
+    problem: *[]const u8,
+) error{ Reported, OutOfMemory }!void {
+    var succeeded: std.ArrayList(Engine.Result) = .empty;
+    for (results) |res| {
+        if (res.status == .succeeded) try succeeded.append(arena, res);
+    }
+    const cp_json = try Scheduler.formatCheckpoint(arena, succeeded.items);
+    try writeFileAtomic(arena, io, cpath, cp_json, "checkpoint", problem);
+}
+
 /// On `error.Reported`, `problem` is the message for the user.
 fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Writer, problem: *[]const u8) !void {
     var logger: Logger = .{ .writer = stderr };
 
     if (args.command == .worker) {
+        const token = try resolveEnvToken(arena, args.auth_env, problem);
         const addr = Worker.parseListenAddress(arena, args.listen, problem) catch |err| switch (err) {
             error.InvalidAddress => return error.Reported,
             error.OutOfMemory => |e| return e,
@@ -142,10 +272,13 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
             .capabilities = if (args.allow_shell) all_capabilities else safe_capabilities,
             .concurrency = args.concurrency,
             .logger = &logger,
+            .expected_token = token,
+            .allowed_origins = args.allow_origins,
         };
         logger.log(io, .INFO, "worker listening", .{
             .listen = args.listen,
             .concurrency = args.concurrency,
+            .auth = token != null,
         });
         return serveWorkerUntilSignal(worker, io, addr);
     }
@@ -161,16 +294,167 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
         },
         error.OutOfMemory => |e| return e,
     };
-    const engine: Engine = .{ .executors = executors, .concurrency = args.concurrency, .logger = &logger };
+
+    var worker_pool: WorkerClient = .init(std.heap.smp_allocator);
+    defer worker_pool.deinit(io);
+
+    const active_executors: std.StaticStringMap(Executor) = if (args.workers.len == 0)
+        executors
+    else blk: {
+        const worker_token = try resolveEnvToken(arena, args.worker_auth_env, problem);
+        for (args.workers) |url| {
+            worker_pool.connectUrl(arena, io, url, .{ .bearer_token = worker_token }, problem) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => return error.Reported,
+            };
+        }
+
+        const KV = struct { []const u8, Executor };
+        var kvs: std.ArrayList(KV) = .empty;
+        for (all_capabilities) |builtin_cap| {
+            const local_exec = executors.get(builtin_cap).?;
+            if (worker_pool.hasCapability(builtin_cap)) {
+                try kvs.append(arena, .{ builtin_cap, try worker_pool.executorFor(arena, builtin_cap, local_exec) });
+            } else {
+                try kvs.append(arena, .{ builtin_cap, local_exec });
+            }
+        }
+        const remote_caps = try worker_pool.capabilities(arena);
+        for (remote_caps) |rcap| {
+            if (executors.get(rcap) == null) {
+                try kvs.append(arena, .{ rcap, try worker_pool.executorFor(arena, rcap, null) });
+            }
+        }
+        break :blk try std.StaticStringMap(Executor).init(kvs.items, arena);
+    };
+
+    const engine: Engine = .{ .executors = active_executors, .concurrency = args.concurrency, .logger = &logger };
+
+    var provided_inputs: std.json.ObjectMap = .empty;
+    if (args.inputs_json) |raw_json| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch {
+            problem.* = "-inputs-json must be valid JSON";
+            return error.Reported;
+        };
+        if (parsed != .object) {
+            problem.* = "-inputs-json must be a JSON object";
+            return error.Reported;
+        }
+        for (parsed.object.keys()) |k| {
+            try provided_inputs.put(arena, k, parsed.object.get(k).?);
+        }
+    }
+    for (args.cli_inputs) |pair| {
+        workflow.parseCliInput(arena, wf.inputs, pair.key, pair.value, &provided_inputs, problem) catch |err| return reported(err);
+    }
 
     switch (args.command) {
         .validate => {
             _ = engine.validate(arena, wf, problem) catch |err| return reported(err);
+            if (args.inputs_json != null or args.cli_inputs.len > 0) {
+                _ = workflow.resolveInputsJson(arena, wf.inputs, provided_inputs, problem) catch |err| return reported(err);
+            }
             try stdout.print("{s}: valid ({d} nodes)\n", .{ wf.name, wf.nodes.len });
             try stdout.flush();
         },
+        .graph => {
+            const graph = engine.validate(arena, wf, problem) catch |err| return reported(err);
+            const rendered = try graph_export.render(arena, wf, graph, args.graph_format);
+            try stdout.writeAll(rendered);
+            if (rendered.len == 0 or rendered[rendered.len - 1] != '\n') {
+                try stdout.writeByte('\n');
+            }
+            try stdout.flush();
+        },
+        .plan => {
+            const graph = engine.validate(arena, wf, problem) catch |err| return reported(err);
+            const wf_inputs = workflow.resolveInputsJson(arena, wf.inputs, provided_inputs, problem) catch |err| return reported(err);
+
+            var cache_store: ?Cache = null;
+            defer if (cache_store) |*cs| cs.deinit();
+            if (args.cache_path) |cache_file| {
+                const maybe_bytes: ?[]const u8 = Io.Dir.cwd().readFileAlloc(io, cache_file, arena, .unlimited) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => {
+                        problem.* = try std.fmt.allocPrint(arena, "cannot read cache {s}: {t}", .{ cache_file, err });
+                        return error.Reported;
+                    },
+                };
+                if (maybe_bytes) |cache_bytes| {
+                    cache_store = Cache.parseJson(std.heap.smp_allocator, arena, cache_bytes, problem) catch |err| switch (err) {
+                        error.InvalidCache => {
+                            problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ cache_file, problem.* });
+                            return error.Reported;
+                        },
+                        error.OutOfMemory => |e| return e,
+                    };
+                }
+            }
+
+            var resume_results: []const Engine.Result = &.{};
+            if (args.resume_path) |rpath| {
+                const cp_bytes = Io.Dir.cwd().readFileAlloc(io, rpath, arena, .unlimited) catch |err| {
+                    problem.* = try std.fmt.allocPrint(arena, "cannot read checkpoint {s}: {t}", .{ rpath, err });
+                    return error.Reported;
+                };
+                resume_results = Scheduler.parseCheckpoint(arena, cp_bytes, problem) catch |err| switch (err) {
+                    error.InvalidCheckpoint => {
+                        problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ rpath, problem.* });
+                        return error.Reported;
+                    },
+                    error.OutOfMemory => |e| return e,
+                };
+            }
+
+            const rendered = plan_export.render(
+                arena,
+                wf,
+                graph,
+                .{
+                    .workflow_inputs = wf_inputs,
+                    .resume_from = resume_results,
+                    .cache = if (cache_store) |*cs| cs else null,
+                },
+                args.plan_format,
+                problem,
+            ) catch |err| return reported(err);
+
+            try stdout.writeAll(rendered);
+            if (rendered.len == 0 or rendered[rendered.len - 1] != '\n') {
+                try stdout.writeByte('\n');
+            }
+            try stdout.flush();
+        },
         .run => {
-            var run_opts: Engine.RunOptions = .{};
+            var run_opts: Engine.RunOptions = .{ .inputs = provided_inputs };
+            var trace: Trace = .empty;
+            if (args.trace_path != null) {
+                run_opts.trace = &trace;
+            }
+            var cache_store: ?Cache = null;
+            defer if (cache_store) |*cs| cs.deinit();
+            if (args.cache_path) |cache_file| {
+                const maybe_bytes: ?[]const u8 = Io.Dir.cwd().readFileAlloc(io, cache_file, arena, .unlimited) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => {
+                        problem.* = try std.fmt.allocPrint(arena, "cannot read cache {s}: {t}", .{ cache_file, err });
+                        return error.Reported;
+                    },
+                };
+                if (maybe_bytes) |cache_bytes| {
+                    cache_store = Cache.parseJson(std.heap.smp_allocator, arena, cache_bytes, problem) catch |err| switch (err) {
+                        error.InvalidCache => {
+                            problem.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ cache_file, problem.* });
+                            return error.Reported;
+                        },
+                        error.OutOfMemory => |e| return e,
+                    };
+                } else {
+                    cache_store = Cache.init(std.heap.smp_allocator);
+                }
+                run_opts.cache = &cache_store.?;
+            }
             if (args.resume_path) |rpath| {
                 const cp_bytes = Io.Dir.cwd().readFileAlloc(io, rpath, arena, .unlimited) catch |err| {
                     problem.* = try std.fmt.allocPrint(arena, "cannot read checkpoint {s}: {t}", .{ rpath, err });
@@ -185,21 +469,58 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
                 };
             }
 
-            const report = runUntilSignal(engine, arena, io, wf, run_opts, problem) catch |err| return reported(err);
-            if (args.checkpoint_path) |cpath| {
-                var succeeded: std.ArrayList(Engine.Result) = .empty;
-                for (report.results) |res| {
-                    if (res.status == .succeeded) try succeeded.append(arena, res);
+            const CheckpointCtx = struct {
+                io: Io,
+                path: []const u8,
+                logger: *Logger,
+
+                fn onCheckpoint(ptr: ?*anyopaque, results: []const Engine.Result) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr.?));
+                    var cp_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+                    defer cp_arena.deinit();
+                    var diag: []const u8 = "";
+                    writeCheckpointAtomic(cp_arena.allocator(), self.io, self.path, results, &diag) catch {
+                        self.logger.log(self.io, .WARN, "incremental checkpoint failed", .{
+                            .path = self.path,
+                            .@"error" = diag,
+                        });
+                    };
                 }
-                const cp_json = try Scheduler.formatCheckpoint(arena, succeeded.items);
-                Io.Dir.cwd().writeFile(io, .{ .sub_path = cpath, .data = cp_json }) catch |err| {
-                    problem.* = try std.fmt.allocPrint(arena, "cannot write checkpoint {s}: {t}", .{ cpath, err });
-                    return error.Reported;
-                };
+            };
+            var cp_ctx: CheckpointCtx = .{
+                .io = io,
+                .path = args.checkpoint_path orelse "",
+                .logger = &logger,
+            };
+            if (args.checkpoint_path != null) {
+                run_opts.on_checkpoint = .{ .ptr = &cp_ctx, .writeFn = CheckpointCtx.onCheckpoint };
             }
 
-            try std.json.Stringify.value(report.results, .{ .whitespace = .indent_2 }, stdout);
-            try stdout.writeByte('\n');
+            const report = runUntilSignal(engine, arena, io, wf, run_opts, problem) catch |err| return reported(err);
+            if (args.checkpoint_path) |cpath| {
+                try writeCheckpointAtomic(arena, io, cpath, report.results, problem);
+            }
+            if (args.cache_path) |cache_file| {
+                const cache_json = try cache_store.?.formatJson(arena);
+                try writeFileAtomic(arena, io, cache_file, cache_json, "cache", problem);
+            }
+            if (args.outputs_path) |opath| {
+                const out_json = try Scheduler.formatOutputsJson(arena, report.outputs);
+                try writeFileAtomic(arena, io, opath, out_json, "outputs", problem);
+            }
+            if (args.trace_path) |tpath| {
+                const trace_json = try trace.toJson(arena);
+                try writeFileAtomic(arena, io, tpath, trace_json, "trace", problem);
+            }
+
+            if (args.outputs_only) {
+                const out_json = try Scheduler.formatOutputsJson(arena, report.outputs);
+                try stdout.writeAll(out_json);
+                try stdout.writeByte('\n');
+            } else {
+                try std.json.Stringify.value(report.results, .{ .whitespace = .indent_2 }, stdout);
+                try stdout.writeByte('\n');
+            }
             try stdout.flush();
             if (!report.succeeded()) {
                 problem.* = try std.fmt.allocPrint(arena, "workflow \"{s}\" {s}: {d} failed, {d} skipped", .{
@@ -298,42 +619,153 @@ test {
     _ = @import("dag.zig");
     _ = @import("yaml.zig");
     _ = @import("workflow.zig");
+    _ = @import("Cache.zig");
     _ = @import("Logger.zig");
     _ = @import("Scheduler.zig");
     _ = @import("Engine.zig");
+    _ = @import("Trace.zig");
+    _ = @import("graph_export.zig");
+    _ = @import("plan_export.zig");
     _ = @import("protocol.zig");
     _ = @import("ws.zig");
     _ = @import("Worker.zig");
+    _ = @import("WorkerClient.zig");
     _ = @import("wasm.zig");
     _ = @import("http_transport.zig");
     _ = @import("executor/shell.zig");
     _ = @import("executor/template.zig");
     _ = @import("executor/json.zig");
     _ = @import("executor/guard.zig");
+    _ = @import("executor/coalesce.zig");
+    _ = @import("executor/rank.zig");
+    _ = @import("executor/switch.zig");
     _ = @import("executor/http.zig");
+    _ = @import("executor/embed.zig");
     _ = @import("executor/llm.zig");
 }
 
 test "parses arguments" {
-    const run = Args.parse(&.{ "run", "-concurrency", "2", "-checkpoint", "cp.json", "-resume=prev.json", "w.yaml" }).?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const run = Args.parse(a, &.{
+        "run",
+        "-concurrency",
+        "2",
+        "-checkpoint",
+        "cp.json",
+        "-resume=prev.json",
+        "-cache",
+        "cache.json",
+        "-outputs=out.json",
+        "--outputs-only",
+        "-trace",
+        "trace.json",
+        "-worker",
+        "ws://127.0.0.1:7070",
+        "--worker=ws://127.0.0.1:7071",
+        "-worker-auth-env",
+        "DAGOBERT_WORKER_TOKEN",
+        "-input",
+        "topic=zig=fast",
+        "--input=limit=5",
+        "-inputs-json",
+        "{\"env\":\"prod\"}",
+        "w.yaml",
+    }).?;
     try std.testing.expectEqual(2, run.concurrency);
     try std.testing.expectEqualStrings("w.yaml", run.path);
     try std.testing.expectEqualStrings("cp.json", run.checkpoint_path.?);
     try std.testing.expectEqualStrings("prev.json", run.resume_path.?);
-    try std.testing.expectEqual(3, Args.parse(&.{ "run", "--concurrency=3", "w.yaml" }).?.concurrency);
-    try std.testing.expectEqualStrings("-w", Args.parse(&.{ "validate", "--", "-w" }).?.path);
+    try std.testing.expectEqualStrings("cache.json", run.cache_path.?);
+    try std.testing.expectEqualStrings("out.json", run.outputs_path.?);
+    try std.testing.expect(run.outputs_only);
+    try std.testing.expectEqualStrings("trace.json", run.trace_path.?);
+    try std.testing.expectEqual(2, run.workers.len);
+    try std.testing.expectEqualStrings("ws://127.0.0.1:7070", run.workers[0]);
+    try std.testing.expectEqualStrings("ws://127.0.0.1:7071", run.workers[1]);
+    try std.testing.expectEqualStrings("DAGOBERT_WORKER_TOKEN", run.worker_auth_env.?);
+    try std.testing.expectEqual(2, run.cli_inputs.len);
+    try std.testing.expectEqualStrings("topic", run.cli_inputs[0].key);
+    try std.testing.expectEqualStrings("zig=fast", run.cli_inputs[0].value);
+    try std.testing.expectEqualStrings("limit", run.cli_inputs[1].key);
+    try std.testing.expectEqualStrings("5", run.cli_inputs[1].value);
+    try std.testing.expectEqualStrings("{\"env\":\"prod\"}", run.inputs_json.?);
+    try std.testing.expectEqual(3, Args.parse(a, &.{ "run", "--concurrency=3", "w.yaml" }).?.concurrency);
+    try std.testing.expectEqualStrings("-w", Args.parse(a, &.{ "validate", "--", "-w" }).?.path);
 
-    const wrk = Args.parse(&.{ "worker", "-listen", "127.0.0.1:8080", "-concurrency=8", "--allow-shell" }).?;
+    const g_default = Args.parse(a, &.{ "graph", "w.yaml" }).?;
+    try std.testing.expectEqual(.graph, g_default.command);
+    try std.testing.expectEqual(.mermaid, g_default.graph_format);
+    try std.testing.expectEqualStrings("w.yaml", g_default.path);
+
+    const g_dot = Args.parse(a, &.{ "graph", "-format", "dot", "-worker=ws://127.0.0.1:7070", "w.yaml" }).?;
+    try std.testing.expectEqual(.dot, g_dot.graph_format);
+    try std.testing.expectEqual(1, g_dot.workers.len);
+
+    const g_json = Args.parse(a, &.{ "graph", "--format=json", "w.yaml" }).?;
+    try std.testing.expectEqual(.json, g_json.graph_format);
+
+    const p_default = Args.parse(a, &.{ "plan", "w.yaml" }).?;
+    try std.testing.expectEqual(.plan, p_default.command);
+    try std.testing.expectEqual(.text, p_default.plan_format);
+    try std.testing.expectEqualStrings("w.yaml", p_default.path);
+
+    const p_full = Args.parse(a, &.{
+        "plan",
+        "-format",
+        "json",
+        "-input",
+        "mode=lexical",
+        "-inputs-json",
+        "{\"k\":3}",
+        "-resume",
+        "cp.json",
+        "-cache=cache.json",
+        "-worker",
+        "ws://127.0.0.1:7070",
+        "w.yaml",
+    }).?;
+    try std.testing.expectEqual(.plan, p_full.command);
+    try std.testing.expectEqual(.json, p_full.plan_format);
+    try std.testing.expectEqualStrings("cp.json", p_full.resume_path.?);
+    try std.testing.expectEqualStrings("cache.json", p_full.cache_path.?);
+    try std.testing.expectEqual(1, p_full.cli_inputs.len);
+    try std.testing.expectEqual(1, p_full.workers.len);
+
+    const wrk = Args.parse(a, &.{
+        "worker",
+        "-listen",
+        "127.0.0.1:8080",
+        "-concurrency=8",
+        "--allow-shell",
+        "-auth-env=DAGOBERT_WORKER_TOKEN",
+        "-allow-origin",
+        "http://localhost:8080",
+        "--allow-origin=http://127.0.0.1:8080",
+    }).?;
     try std.testing.expectEqual(.worker, wrk.command);
     try std.testing.expectEqualStrings("127.0.0.1:8080", wrk.listen);
     try std.testing.expectEqual(8, wrk.concurrency);
     try std.testing.expect(wrk.allow_shell);
+    try std.testing.expectEqualStrings("DAGOBERT_WORKER_TOKEN", wrk.auth_env.?);
+    try std.testing.expectEqual(2, wrk.allow_origins.len);
+    try std.testing.expectEqualStrings("http://localhost:8080", wrk.allow_origins[0]);
 
     for ([_][]const []const u8{
-        &.{},                                    &.{"nope"},
-        &.{"run"},                               &.{ "run", "a", "b" },
-        &.{ "run", "-concurrency", "0", "a" },   &.{ "run", "-concurrency", "a" },
-        &.{ "validate", "-concurrency=1", "a" }, &.{ "run", "-x", "a" },
-        &.{ "worker", "extra.yaml" },            &.{ "run", "--allow-shell", "w.yaml" },
-    }) |argv| try std.testing.expectEqual(null, Args.parse(argv));
+        &.{},                                        &.{"nope"},
+        &.{"run"},                                   &.{ "run", "a", "b" },
+        &.{ "run", "-concurrency", "0", "a" },       &.{ "run", "-concurrency", "a" },
+        &.{ "validate", "-concurrency=1", "a" },     &.{ "run", "-x", "a" },
+        &.{ "worker", "extra.yaml" },                &.{ "run", "--allow-shell", "w.yaml" },
+        &.{ "worker", "-auth-env=", "x" },           &.{ "run", "-auth-env", "TOK", "w.yaml" },
+        &.{ "run", "-input", "no_eq", "w.yaml" },    &.{ "run", "-input", "=val", "w.yaml" },
+        &.{ "run", "-trace=", "w.yaml" },            &.{ "validate", "-trace", "t.json", "w.yaml" },
+        &.{ "run", "-cache=", "w.yaml" },            &.{ "validate", "-cache", "c.json", "w.yaml" },
+        &.{ "run", "-outputs=", "w.yaml" },          &.{ "run", "--outputs-only=1", "w.yaml" },
+        &.{ "validate", "-outputs-only", "w.yaml" }, &.{ "graph", "-format", "xml", "w.yaml" },
+        &.{ "run", "-format", "dot", "w.yaml" },     &.{ "plan", "-format", "mermaid", "w.yaml" },
+        &.{ "plan", "-checkpoint", "c", "w.yaml" },  &.{ "plan", "-outputs-only", "w.yaml" },
+    }) |argv| try std.testing.expectEqual(null, Args.parse(a, argv));
 }

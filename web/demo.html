@@ -142,8 +142,29 @@
       .node-badge.succeeded {
         border-color: var(--ok);
       }
+      .node-badge.cached {
+        border-color: var(--accent);
+        box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.25);
+      }
       .node-badge.failed {
         border-color: var(--err);
+      }
+      .node-badge.retrying {
+        border-color: var(--warn);
+      }
+      .node-badge.skipped {
+        border-style: dashed;
+        border-color: var(--muted);
+        color: var(--muted);
+        opacity: 0.8;
+      }
+      .node-badge .policy-tag {
+        font-size: 0.7rem;
+        margin-left: 5px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: #1c2128;
+        color: var(--warn);
       }
       pre {
         margin: 0;
@@ -169,23 +190,50 @@
         <h2>Workflow YAML</h2>
         <div class="toolbar">
           <select id="presetSelect" aria-label="Preset workflow">
+            <option value="semantic_rag">Preset: Semantic RAG (Rank + Switch + Cache + Outputs)</option>
             <option value="portable">Preset: Zero-Hop Portable WASM</option>
+            <option value="router">Preset: Parameterized Conditional Router</option>
             <option value="hybrid">Preset: Hybrid WASM + Streaming Web Worker</option>
+            <option value="resilient">Preset: Resilient Retry &amp; Timeout</option>
             <option value="remote">Preset: Remote Native WebSocket Worker</option>
           </select>
           <button id="validateBtn" type="button">Validate</button>
+          <button id="planBtn" type="button">Dry-Run Plan</button>
           <button id="runBtn" class="primary" type="button">Run DAG</button>
           <button id="resumeBtn" type="button" disabled>Resume Checkpoint</button>
           <button id="cancelBtn" type="button" disabled>Cancel</button>
         </div>
+        <div class="toolbar">
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; cursor: pointer">
+            <input id="cacheToggle" type="checkbox" checked />
+            Memoization Cache
+          </label>
+          <span id="cacheStatus" class="status-pill">Cache: 0 entries</span>
+          <button id="clearCacheBtn" type="button">Clear Cache</button>
+          <button id="downloadTraceBtn" type="button" disabled>Download Trace JSON</button>
+        </div>
         <textarea id="yamlInput" spellcheck="false"></textarea>
+        <h2>Workflow Inputs (JSON)</h2>
+        <textarea
+          id="inputsJson"
+          spellcheck="false"
+          style="min-height: 74px"
+          aria-label="Workflow runtime inputs JSON"
+        >{}</textarea>
         <div class="toolbar">
           <input
             id="wsUrl"
             type="text"
             value="ws://127.0.0.1:7070"
-            style="flex: 1; min-width: 180px"
+            style="flex: 1; min-width: 170px"
             aria-label="Remote worker WebSocket URL"
+          />
+          <input
+            id="wsToken"
+            type="password"
+            placeholder="Bearer token (optional)"
+            style="min-width: 150px"
+            aria-label="Remote worker bearer token"
           />
           <button id="connectWsBtn" type="button">Connect Native Worker</button>
         </div>
@@ -195,6 +243,25 @@
       <section class="card">
         <h2>Topological Plan &amp; Live Node State</h2>
         <div id="dagPlan" class="nodes"></div>
+        <div class="toolbar" style="justify-content: space-between">
+          <h2>Dry-Run Execution Wave Plan</h2>
+          <select id="planFormatSelect" aria-label="Execution plan export format">
+            <option value="text">Wave Plan (Text)</option>
+            <option value="json">Wave Plan (JSON)</option>
+          </select>
+        </div>
+        <pre id="planBox"></pre>
+        <div class="toolbar" style="justify-content: space-between">
+          <h2>DAG Graph Preview</h2>
+          <select id="graphFormatSelect" aria-label="DAG graph export format">
+            <option value="mermaid">Mermaid (flowchart TD)</option>
+            <option value="dot">Graphviz DOT</option>
+            <option value="json">Static Inspection JSON</option>
+          </select>
+        </div>
+        <pre id="graphBox"></pre>
+        <h2>Declared Workflow Outputs</h2>
+        <pre id="outputsBox">No run outputs yet.</pre>
         <h2>Live Event &amp; Streaming Output</h2>
         <pre id="streamLog"></pre>
         <h2>Report JSON</h2>
@@ -263,6 +330,29 @@ nodes:
       not_empty: true
       contains: "WASM"`,
 
+        resilient: `name: resilient-retry-demo
+nodes:
+  - id: prompt
+    type: template
+    with:
+      template: "Generate structured summary"
+  - id: call
+    type: flaky_llm
+    depends_on: [prompt]
+    timeout_ms: 2500
+    retry:
+      max_attempts: 3
+      backoff_ms: 150
+      max_backoff_ms: 600
+    with:
+      model: browser-flaky-sim
+  - id: verify
+    type: guard
+    depends_on: [call]
+    with:
+      not_empty: true
+      format: json_object`,
+
         remote: `name: remote-native-worker
 nodes:
   - id: prepare
@@ -280,31 +370,202 @@ nodes:
     depends_on: [fetch]
     with:
       not_empty: true`,
+
+        router: `name: parameterized-conditional-router
+inputs:
+  query:
+    type: string
+    required: true
+    description: Request to route
+  tier:
+    type: string
+    default: fast
+    description: Branch selector ("fast" or "deep")
+  limit:
+    type: integer
+    default: 3
+nodes:
+  - id: fast_branch
+    type: template
+    when:
+      input: tier
+      equals: fast
+    with:
+      template: '{"route":"fast","limit":{{inputs.limit}},"answer":"Zero-hop WASM handled: {{inputs.query}}"}'
+  - id: deep_branch
+    type: mock_llm
+    when:
+      input: tier
+      equals: deep
+    with:
+      model: browser-worker-sim
+  - id: converged
+    type: coalesce
+    depends_on: [deep_branch, fast_branch]
+    join: any
+    with:
+      prefer: [deep_branch, fast_branch]
+      format: json
+      - id: verify
+    type: guard
+    depends_on: [converged]
+    with:
+      not_empty: true
+      format: json_object`,
+
+        semantic_rag: `name: browser-semantic-rag
+inputs:
+  query:
+    type: string
+    required: true
+  audience:
+    type: string
+    default: engineer
+  mode:
+    type: string
+    default: lexical
+nodes:
+  - id: persona
+    type: switch
+    cache: true
+    with:
+      on: "{{inputs.audience}}"
+      cases:
+        engineer: "Focus on sans-I/O Zig scheduling, ThreadSanitizer safety, and zero-hop WASM execution."
+        executive: "Highlight deterministic reliability and token savings from SHA-256 node memoization."
+      default: "Provide a concise answer grounded in retrieved documents."
+  - id: lexical_hits
+    type: rank
+    cache: true
+    when:
+      input: mode
+      equals: lexical
+    with:
+      metric: bm25
+      query: "{{inputs.query}}"
+      top_k: 2
+      output_format: results
+      candidates:
+        - id: doc-scheduler
+          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving retries, when predicates, join:any, and SHA-256 memoization."
+        - id: doc-wasm
+          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch zero-hop in WebAssembly memory."
+        - id: doc-plan
+          text: "dagobert plan computes parallel execution waves and statically predicts run, cached, seeded, and skip_condition actions."
+  - id: query_vec
+    type: mock_embed
+    cache: true
+    when:
+      input: mode
+      equals: vector
+    with:
+      model: browser-embed-sim
+  - id: vector_hits
+    type: rank
+    cache: true
+    depends_on: [query_vec]
+    when:
+      input: mode
+      equals: vector
+    with:
+      metric: cosine
+      query_from: query_vec
+      top_k: 2
+      output_format: results
+      candidates:
+        - id: doc-scheduler
+          vector: [0.65, 0.55, 0.40, 0.33]
+          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving retries, when predicates, join:any, and SHA-256 memoization."
+        - id: doc-wasm
+          vector: [0.91, 0.32, 0.18, 0.19]
+          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch zero-hop in WebAssembly memory."
+        - id: doc-plan
+          vector: [0.42, 0.78, 0.25, 0.39]
+          text: "dagobert plan computes parallel execution waves and statically predicts run, cached, seeded, and skip_condition actions."
+  - id: context
+    type: coalesce
+    depends_on: [vector_hits, lexical_hits]
+    join: any
+    with:
+      prefer: [vector_hits, lexical_hits]
+  - id: synthesize
+    type: mock_llm
+    cache: true
+    depends_on: [persona, context]
+    with:
+      model: browser-worker-sim
+outputs:
+  top_doc_id:
+    node: context
+    pointer: /0/id
+  top_doc_text:
+    node: context
+    pointer: /0/item/text
+  guidance: persona
+  answer: synthesize`,
+      };
+
+      const PRESET_INPUTS = {
+        semantic_rag: JSON.stringify(
+          { query: "How does zero-hop WebAssembly execution work?", audience: "engineer", mode: "lexical" },
+          null,
+          2,
+        ),
+        portable: "{}",
+        router: JSON.stringify({ query: "Verify conditional WASM routing", tier: "fast", limit: 5 }, null, 2),
+        hybrid: "{}",
+        resilient: "{}",
+        remote: "{}",
       };
 
       const wasmStatus = document.getElementById("wasmStatus");
       const presetSelect = document.getElementById("presetSelect");
       const yamlInput = document.getElementById("yamlInput");
+      const inputsJson = document.getElementById("inputsJson");
       const validateBtn = document.getElementById("validateBtn");
+      const planBtn = document.getElementById("planBtn");
       const runBtn = document.getElementById("runBtn");
       const resumeBtn = document.getElementById("resumeBtn");
       const cancelBtn = document.getElementById("cancelBtn");
+      const cacheToggle = document.getElementById("cacheToggle");
+      const cacheStatus = document.getElementById("cacheStatus");
+      const clearCacheBtn = document.getElementById("clearCacheBtn");
+      const downloadTraceBtn = document.getElementById("downloadTraceBtn");
       const connectWsBtn = document.getElementById("connectWsBtn");
       const wsUrl = document.getElementById("wsUrl");
+      const wsToken = document.getElementById("wsToken");
       const capsInfo = document.getElementById("capsInfo");
       const dagPlan = document.getElementById("dagPlan");
+      const planFormatSelect = document.getElementById("planFormatSelect");
+      const planBox = document.getElementById("planBox");
+      const graphFormatSelect = document.getElementById("graphFormatSelect");
+      const graphBox = document.getElementById("graphBox");
+      const outputsBox = document.getElementById("outputsBox");
       const streamLog = document.getElementById("streamLog");
       const reportBox = document.getElementById("reportBox");
 
-      yamlInput.value = PRESETS.portable;
+      yamlInput.value = PRESETS.semantic_rag;
+      inputsJson.value = PRESET_INPUTS.semantic_rag;
+
+      function parseInputsEditor() {
+        const raw = inputsJson.value.trim();
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Workflow Inputs must be a JSON object");
+        }
+        return parsed;
+      }
 
       const pool = new WorkerPool();
       const channel = new MessageChannel();
+      let flakyCalls = 0;
       serveWorkerPort(channel.port1, {
         concurrency: 4,
         handlers: {
           mock_llm: async (req, { signal, emitChunk }) => {
-            const prompt = req.inputs[0]?.output ?? "";
+            const wfQuery = req.workflowInputs.find((i) => i.node === "query")?.output;
+            const prompt = req.inputs[0]?.output ?? wfQuery ?? "";
             const tokens = [
               "Zig ",
               "compiles ",
@@ -327,6 +588,28 @@ nodes:
               usage: { model: String(req.with.model ?? "sim"), input_tokens: 12, output_tokens: tokens.length },
             };
           },
+          flaky_llm: async (req, { emitChunk }) => {
+            flakyCalls += 1;
+            if (flakyCalls % 2 === 1) {
+              return {
+                failure: "transient 429 rate_limit_exceeded",
+                usage: { model: String(req.with.model ?? "flaky"), input_tokens: 8, output_tokens: 0 },
+              };
+            }
+            const json = '{"status":"recovered","attempts":2}';
+            emitChunk(json);
+            return {
+              output: json,
+              usage: { model: String(req.with.model ?? "flaky"), input_tokens: 8, output_tokens: 9 },
+            };
+          },
+          mock_embed: async (req) => {
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              output: JSON.stringify([0.92, 0.31, 0.17, 0.18]),
+              usage: { model: String(req.with.model ?? "embed-sim"), input_tokens: 9, output_tokens: 0 },
+            };
+          },
         },
       });
       await pool.attachPort(channel.port2);
@@ -334,11 +617,48 @@ nodes:
       let runtime = null;
       let activeAbort = null;
       let lastCheckpoint = null;
+      let lastTrace = null;
+      const sessionCache = { version: 1, entries: [] };
+
+      function updateCacheStatus() {
+        const count = sessionCache.entries.length;
+        cacheStatus.textContent = `Cache: ${count} ${count === 1 ? "entry" : "entries"}`;
+        cacheStatus.classList.toggle("ready", cacheToggle.checked && count > 0);
+      }
+      updateCacheStatus();
 
       function updateCaps() {
-        capsInfo.textContent = `Local in-WASM: template, json, guard | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
+        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
       }
       updateCaps();
+
+      function renderGraphPreview() {
+        if (!runtime) return;
+        try {
+          graphBox.textContent = runtime.graph(yamlInput.value, {
+            format: graphFormatSelect.value,
+            capabilities: pool.capabilities(),
+          });
+        } catch (err) {
+          graphBox.textContent = `Graph error: ${err.message}`;
+        }
+      }
+
+      function renderWavePlanPreview() {
+        if (!runtime) return;
+        try {
+          const fmt = planFormatSelect.value;
+          const res = runtime.plan(yamlInput.value, {
+            format: fmt,
+            capabilities: pool.capabilities(),
+            inputs: parseInputsEditor(),
+            cache: cacheToggle.checked ? sessionCache : false,
+          });
+          planBox.textContent = fmt === "json" ? JSON.stringify(res, null, 2) : res;
+        } catch (err) {
+          planBox.textContent = `Plan error: ${err.message}`;
+        }
+      }
 
       function renderPlan(summary, statuses = {}) {
         dagPlan.textContent = "";
@@ -350,10 +670,49 @@ nodes:
           div.textContent = `${node.id} (${node.type})`;
           const tag = document.createElement("span");
           tag.className = "tag";
-          tag.textContent = node.execution;
+          tag.textContent = st === "cached" ? "CACHED" : node.execution;
           div.appendChild(tag);
+          if (node.cache) {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = "cache";
+            div.appendChild(p);
+          }
+          if (node.has_when) {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = "when";
+            div.appendChild(p);
+          }
+          if (node.join === "any") {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = "join:any";
+            div.appendChild(p);
+          }
+          if (typeof node.timeout_ms === "number" && node.timeout_ms > 0) {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = `${node.timeout_ms}ms`;
+            div.appendChild(p);
+          }
+          if (typeof node.max_attempts === "number" && node.max_attempts > 1) {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = `${node.max_attempts}x`;
+            div.appendChild(p);
+          }
           dagPlan.appendChild(div);
         }
+      }
+
+      function renderOutputs(outputs) {
+        const entries = Object.entries(outputs ?? {});
+        if (entries.length === 0) {
+          outputsBox.textContent = "No declared outputs.";
+          return;
+        }
+        outputsBox.textContent = JSON.stringify(outputs, null, 2);
       }
 
       function appendLog(line) {
@@ -365,36 +724,97 @@ nodes:
         runtime = await Dagobert.load("../bin/dagobert.wasm");
         wasmStatus.textContent = "dagobert.wasm ABI v1 ready";
         wasmStatus.classList.add("ready");
-        renderPlan(runtime.validate(yamlInput.value));
+        renderPlan(
+          runtime.validate(yamlInput.value, {
+            capabilities: pool.capabilities(),
+            inputs: parseInputsEditor(),
+          }),
+        );
+        renderWavePlanPreview();
+        renderGraphPreview();
       } catch (err) {
         wasmStatus.textContent = `Failed to load ../bin/dagobert.wasm (${err.message})`;
       }
 
       presetSelect.addEventListener("change", () => {
         yamlInput.value = PRESETS[presetSelect.value];
+        inputsJson.value = PRESET_INPUTS[presetSelect.value] ?? "{}";
+        lastCheckpoint = null;
+        resumeBtn.disabled = true;
         if (runtime) {
           try {
-            renderPlan(runtime.validate(yamlInput.value));
+            renderPlan(
+              runtime.validate(yamlInput.value, {
+                capabilities: pool.capabilities(),
+                inputs: parseInputsEditor(),
+              }),
+            );
           } catch {}
+          renderWavePlanPreview();
+          renderGraphPreview();
         }
+      });
+
+      graphFormatSelect.addEventListener("change", () => {
+        renderGraphPreview();
+      });
+
+      planFormatSelect.addEventListener("change", () => {
+        renderWavePlanPreview();
+      });
+
+      cacheToggle.addEventListener("change", () => {
+        updateCacheStatus();
+        renderWavePlanPreview();
+      });
+
+      clearCacheBtn.addEventListener("click", () => {
+        sessionCache.entries = [];
+        updateCacheStatus();
+        renderWavePlanPreview();
+        appendLog("[cache] Cleared session memoization cache.");
+      });
+
+      downloadTraceBtn.addEventListener("click", () => {
+        if (!lastTrace) return;
+        const blob = new Blob([JSON.stringify(lastTrace, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "dagobert-trace.json";
+        a.click();
+        URL.revokeObjectURL(url);
       });
 
       validateBtn.addEventListener("click", () => {
         if (!runtime) return;
         try {
-          const summary = runtime.validate(yamlInput.value, { capabilities: pool.capabilities() });
+          const inputs = parseInputsEditor();
+          const summary = runtime.validate(yamlInput.value, {
+            capabilities: pool.capabilities(),
+            inputs,
+          });
           renderPlan(summary);
+          renderWavePlanPreview();
+          renderGraphPreview();
           reportBox.textContent = JSON.stringify(summary, null, 2);
         } catch (err) {
           reportBox.textContent = `Validation error: ${err.message}`;
         }
       });
 
+      planBtn.addEventListener("click", () => {
+        renderWavePlanPreview();
+      });
+
       connectWsBtn.addEventListener("click", async () => {
         try {
-          await pool.connectWebSocket(wsUrl.value.trim());
+          const token = wsToken.value.trim();
+          await pool.connectWebSocket(wsUrl.value.trim(), token ? { token } : {});
           updateCaps();
-          appendLog(`[ws] Connected to ${wsUrl.value.trim()}`);
+          renderWavePlanPreview();
+          renderGraphPreview();
+          appendLog(`[ws] Connected to ${wsUrl.value.trim()}${token ? " (authenticated)" : ""}`);
         } catch (err) {
           appendLog(`[ws] Error: ${err.message}`);
         }
@@ -405,9 +825,16 @@ nodes:
         streamLog.textContent = "";
         const statuses = {};
         let summary;
+        let inputs;
         try {
-          summary = runtime.validate(yamlInput.value, { capabilities: pool.capabilities() });
+          inputs = parseInputsEditor();
+          summary = runtime.validate(yamlInput.value, {
+            capabilities: pool.capabilities(),
+            inputs,
+          });
           renderPlan(summary, statuses);
+          renderWavePlanPreview();
+          renderGraphPreview();
         } catch (err) {
           reportBox.textContent = `Validation error: ${err.message}`;
           return;
@@ -421,7 +848,10 @@ nodes:
         try {
           const report = await runtime.run(yamlInput.value, {
             pool,
+            inputs,
             resumeFrom,
+            cache: cacheToggle.checked ? sessionCache : false,
+            trace: true,
             signal: activeAbort.signal,
             onCheckpoint: (cp) => {
               lastCheckpoint = cp;
@@ -432,15 +862,38 @@ nodes:
                 appendLog(`[start] ${ev.node} (${ev.nodeType}) -> worker`);
               } else if (ev.type === "node_chunk") {
                 streamLog.textContent += ev.delta;
+              } else if (ev.type === "node_cached") {
+                statuses[ev.node] = "cached";
+                renderPlan(summary, statuses);
+                appendLog(`[cached] ${ev.node} (SHA-256 memoization hit, 0 tokens)`);
+              } else if (ev.type === "node_retrying") {
+                statuses[ev.node] = "retrying";
+                renderPlan(summary, statuses);
+                appendLog(
+                  `[retry] ${ev.node} attempt ${ev.attempt}/${ev.maxAttempts} in ${ev.delayMs}ms (${ev.reason})`,
+                );
+              } else if (ev.type === "node_skipped") {
+                statuses[ev.node] = "skipped";
+                renderPlan(summary, statuses);
+                appendLog(`[skipped] ${ev.node} (${ev.reason})`);
               } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
                 statuses[ev.node] = ev.result.status;
                 renderPlan(summary, statuses);
-                appendLog(`\n[${ev.result.status}] ${ev.node} (${ev.execution})`);
+                const attemptsNote =
+                  ev.result.attempts && ev.result.attempts > 1
+                    ? `, attempts=${ev.result.attempts}`
+                    : "";
+                appendLog(`\n[${ev.result.status}] ${ev.node} (${ev.execution}${attemptsNote})`);
               }
             },
           });
           const elapsed = (performance.now() - t0).toFixed(2);
-          appendLog(`Done in ${elapsed} ms`);
+          lastTrace = report.trace ?? null;
+          downloadTraceBtn.disabled = !lastTrace;
+          updateCacheStatus();
+          renderWavePlanPreview();
+          renderOutputs(report.outputs);
+          appendLog(`Done in ${elapsed} ms (cached=${report.cached})`);
           reportBox.textContent = JSON.stringify(report, null, 2);
         } catch (err) {
           reportBox.textContent = `Execution error: ${err.message}`;

@@ -64,14 +64,20 @@ export function serveWorkerPort(port, options = {}) {
       const controller = new AbortController();
       active.set(msg.id, controller);
       const start = performance.now();
+      const timeoutMs =
+        typeof msg.timeout_ms === "number" && msg.timeout_ms > 0 ? msg.timeout_ms : null;
+      const timeoutReason = timeoutMs !== null ? `timed out after ${timeoutMs}ms` : null;
+      let timedOut = false;
+      let timer = null;
 
-      try {
-        const res = await handler(
+      const taskPromise = Promise.resolve().then(() =>
+        handler(
           {
             id: msg.id,
             nodeId: msg.node_id,
             with: msg.with ?? {},
             inputs: msg.inputs ?? [],
+            workflowInputs: msg.workflow_inputs ?? [],
           },
           {
             signal: controller.signal,
@@ -81,9 +87,29 @@ export function serveWorkerPort(port, options = {}) {
               }
             },
           },
-        );
+        ),
+      );
+      taskPromise.catch(() => {});
+
+      try {
+        const res = await (timeoutMs !== null
+          ? Promise.race([
+              taskPromise,
+              new Promise((_, rejectTimeout) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  controller.abort();
+                  rejectTimeout(new Error(timeoutReason));
+                }, timeoutMs);
+              }),
+            ])
+          : taskPromise);
 
         const duration_ms = Math.max(0, Math.round(performance.now() - start));
+        if (timedOut) {
+          send({ type: "result", id: msg.id, failure: timeoutReason, duration_ms });
+          return;
+        }
         if (controller.signal.aborted) {
           send({ type: "result", id: msg.id, failure: "canceled", duration_ms });
           return;
@@ -99,14 +125,17 @@ export function serveWorkerPort(port, options = {}) {
         send({
           type: "result",
           id: msg.id,
-          failure: controller.signal.aborted
-            ? "canceled"
-            : err instanceof Error
-              ? err.message
-              : String(err),
+          failure: timedOut
+            ? timeoutReason
+            : controller.signal.aborted
+              ? "canceled"
+              : err instanceof Error
+                ? err.message
+                : String(err),
           duration_ms,
         });
       } finally {
+        if (timer !== null) clearTimeout(timer);
         active.delete(msg.id);
       }
     }

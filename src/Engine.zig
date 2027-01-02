@@ -1,10 +1,12 @@
 //! Schedules workflow nodes in dependency order, using a fixed set of executors.
 
 const std = @import("std");
+const Cache = @import("Cache.zig");
 const dag = @import("dag.zig");
 const Executor = @import("Executor.zig");
 const Logger = @import("Logger.zig");
 const Scheduler = @import("Scheduler.zig");
+const Trace = @import("Trace.zig");
 const workflow = @import("workflow.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -21,9 +23,26 @@ pub const Status = Scheduler.Status;
 pub const Result = Scheduler.Result;
 pub const Report = Scheduler.Report;
 
+pub const CheckpointSink = struct {
+    ptr: ?*anyopaque = null,
+    writeFn: *const fn (ptr: ?*anyopaque, results: []const Result) void,
+
+    pub fn emit(s: CheckpointSink, results: []const Result) void {
+        s.writeFn(s.ptr, results);
+    }
+};
+
 pub const RunOptions = struct {
+    /// Runtime workflow input values validated upfront against `wf.inputs`.
+    inputs: std.json.ObjectMap = .empty,
     /// Previously succeeded results to seed before running remaining nodes.
     resume_from: []const Result = &.{},
+    /// Invoked on the scheduler-owner task after each node succeeds.
+    on_checkpoint: ?CheckpointSink = null,
+    /// Single-owner Chrome Trace Event timeline collector mutated solely on the scheduler task.
+    trace: ?*Trace = null,
+    /// Single-owner content-addressed memoization store mutated solely on the scheduler task.
+    cache: ?*Cache = null,
 };
 
 pub const Error = error{ InvalidWorkflow, InvalidCheckpoint, OutOfMemory };
@@ -37,6 +56,8 @@ pub fn validate(e: Engine, arena: Allocator, wf: workflow.Workflow, diag: *[]con
         error.InvalidGraph => return error.InvalidWorkflow,
         error.OutOfMemory => |oom| return oom,
     };
+    try workflow.validateWhenCrossRefs(arena, wf, diag);
+    try workflow.validateOutputCrossRefs(arena, wf, diag);
     for (wf.nodes) |node| {
         const executor = e.executors.get(node.type) orelse {
             diag.* = try std.fmt.allocPrint(arena, "node \"{s}\" has unknown type \"{s}\"", .{ node.id, node.type });
@@ -46,15 +67,40 @@ pub fn validate(e: Engine, arena: Allocator, wf: workflow.Workflow, diag: *[]con
             diag.* = try std.fmt.allocPrint(arena, "node \"{s}\": {s}", .{ node.id, problem });
             return error.InvalidWorkflow;
         }
+        if (try executor.validateReferences(arena, node.with, .{ .inputs = wf.inputs, .depends_on = node.depends_on })) |problem| {
+            diag.* = try std.fmt.allocPrint(arena, "node \"{s}\": {s}", .{ node.id, problem });
+            return error.InvalidWorkflow;
+        }
     }
     return graph;
 }
 
 const NodeCompletion = struct {
     index: usize,
+    attempt: u32,
+    ts_us: u64,
+    dur_us: u64,
     outcome: Executor.Outcome,
     task_arena: std.heap.ArenaAllocator,
 };
+
+const PendingBackoff = struct {
+    active: bool = false,
+    attempt: u32 = 0,
+    delay_ms: u64 = 0,
+    start_us: u64 = 0,
+    reason: []const u8 = "",
+};
+
+const EngineEvent = union(enum) {
+    node_done: NodeCompletion,
+    retry_ready: usize,
+};
+
+fn elapsedUs(io: Io, start: Io.Timestamp) u64 {
+    const ns = start.untilNow(io, .awake).toNanoseconds();
+    return @intCast(@max(0, @divTrunc(ns, std.time.ns_per_us)));
+}
 
 /// Runs `wf`. A failure skips everything downstream of the failed node while
 /// independent branches continue. Canceling the calling task cancels the
@@ -83,32 +129,114 @@ pub fn runOptions(
 ) Error!Report {
     std.debug.assert(e.concurrency > 0);
     const graph = try e.validate(arena, wf, diag);
+    const workflow_inputs = try workflow.resolveInputsJson(arena, wf.inputs, options.inputs, diag);
 
     // Scheduling state and `arena` belong solely to this task. Each node task
     // allocates in its own `task_arena`, which is copied into `arena` and freed
     // here upon completion.
-    var scheduler = try Scheduler.init(arena, wf, graph, e.concurrency);
+    var scheduler = try Scheduler.initWithInputs(arena, wf, graph, e.concurrency, workflow_inputs);
     if (options.resume_from.len > 0) {
         try scheduler.resumeFrom(arena, options.resume_from, diag);
     }
 
-    var done: Io.Queue(NodeCompletion) = .init(try arena.alloc(NodeCompletion, wf.nodes.len));
+    const run_start: Io.Timestamp = .now(io, .awake);
+    const active_cache_keys = try arena.alloc(?[]const u8, wf.nodes.len);
+    @memset(active_cache_keys, null);
+    var pending_backoffs: []PendingBackoff = &.{};
+    if (options.trace) |tr| {
+        try tr.recordLaneName(arena, 0, try std.fmt.allocPrint(arena, "workflow: {s}", .{wf.name}));
+        for (wf.nodes, 0..) |node, idx| {
+            try tr.recordLaneName(
+                arena,
+                @intCast(idx + 1),
+                try std.fmt.allocPrint(arena, "{s} [{s}]", .{ node.id, node.type }),
+            );
+        }
+        pending_backoffs = try arena.alloc(PendingBackoff, wf.nodes.len);
+        @memset(pending_backoffs, .{});
+    }
+
+    var events: Io.Queue(EngineEvent) = .init(try arena.alloc(EngineEvent, wf.nodes.len));
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
 
     while (true) {
+        while (scheduler.takeSkipped()) |sk| {
+            e.logger.log(io, .INFO, "node skipped", .{
+                .node = sk.node,
+                .type = wf.nodes[sk.index].type,
+                .reason = sk.reason,
+            });
+            if (options.trace) |tr| {
+                try tr.recordSkip(arena, sk.index, sk.node, wf.nodes[sk.index].type, elapsedUs(io, run_start), sk.reason);
+            }
+        }
         while (try scheduler.next(arena)) |job| {
-            if (tasks.concurrent(io, runNode, .{ e, io, &done, job })) |_| {} else |err| switch (err) {
+            if (job.node.cache) {
+                if (options.cache) |cache_store| {
+                    const key = try Cache.computeKey(arena, job.node.type, job.node.with, job.inputs, job.workflow_inputs);
+                    if (cache_store.get(key)) |hit| {
+                        const hit_us = elapsedUs(io, run_start);
+                        _ = try scheduler.completeCached(arena, job.index, hit.output, hit.usage.model);
+                        if (hit.usage.model.len > 0) {
+                            e.logger.log(io, .INFO, "node cached", .{
+                                .node = job.node.id,
+                                .type = job.node.type,
+                                .model = hit.usage.model,
+                            });
+                        } else {
+                            e.logger.log(io, .INFO, "node cached", .{
+                                .node = job.node.id,
+                                .type = job.node.type,
+                            });
+                        }
+                        if (options.trace) |tr| {
+                            try tr.recordCacheHit(arena, job.index, job.node.id, job.node.type, hit_us, hit.usage.model);
+                        }
+                        if (options.on_checkpoint) |sink| {
+                            sink.emit(try scheduler.checkpoint(arena));
+                        }
+                        while (scheduler.takeSkipped()) |sk| {
+                            e.logger.log(io, .INFO, "node skipped", .{
+                                .node = sk.node,
+                                .type = wf.nodes[sk.index].type,
+                                .reason = sk.reason,
+                            });
+                            if (options.trace) |tr| {
+                                try tr.recordSkip(arena, sk.index, sk.node, wf.nodes[sk.index].type, elapsedUs(io, run_start), sk.reason);
+                            }
+                        }
+                        continue;
+                    }
+                    active_cache_keys[job.index] = key;
+                }
+            }
+            if (tasks.concurrent(io, runNode, .{ e, io, &events, run_start, job })) |_| {} else |err| switch (err) {
                 error.ConcurrencyUnavailable => {
-                    _ = try scheduler.complete(arena, job.index, .{
+                    const fail_us = elapsedUs(io, run_start);
+                    _ = try scheduler.completeOutcome(arena, job.index, .{
                         .failure = "cannot start another task",
                     });
+                    if (options.trace) |tr| {
+                        try tr.recordNodeAttempt(
+                            arena,
+                            job.index,
+                            job.node.id,
+                            job.node.type,
+                            job.attempt,
+                            fail_us,
+                            1,
+                            "failed",
+                            "cannot start another task",
+                            .{},
+                        );
+                    }
                 },
             }
         }
-        if (scheduler.running == 0) break;
+        if (scheduler.running == 0 and (scheduler.canceled or scheduler.pending_retries == 0)) break;
 
-        var completion = (if (scheduler.canceled) done.getOneUncancelable(io) else done.getOne(io)) catch |err| switch (err) {
+        var ev = (if (scheduler.canceled) events.getOneUncancelable(io) else events.getOne(io)) catch |err| switch (err) {
             error.Closed => unreachable,
             error.Canceled => {
                 scheduler.cancel();
@@ -116,13 +244,189 @@ pub fn runOptions(
                 continue;
             },
         };
-        defer completion.task_arena.deinit();
 
-        const owned = try cloneOutcome(arena, completion.outcome);
-        _ = try scheduler.complete(arena, completion.index, owned);
+        switch (ev) {
+            .retry_ready => |idx| {
+                if (options.trace) |tr| {
+                    if (pending_backoffs[idx].active) {
+                        const pb = pending_backoffs[idx];
+                        pending_backoffs[idx].active = false;
+                        const now_us = elapsedUs(io, run_start);
+                        try tr.recordRetryBackoff(
+                            arena,
+                            idx,
+                            wf.nodes[idx].id,
+                            wf.nodes[idx].type,
+                            pb.attempt,
+                            pb.delay_ms,
+                            pb.start_us,
+                            now_us -| pb.start_us,
+                            pb.reason,
+                        );
+                    }
+                }
+                _ = try scheduler.releaseRetry(arena, idx);
+            },
+            .node_done => |*completion| {
+                defer completion.task_arena.deinit();
+                const owned = try cloneOutcome(arena, completion.outcome);
+                const node = wf.nodes[completion.index];
+                switch (try scheduler.completeOutcome(arena, completion.index, owned)) {
+                    .finished => |res| {
+                        if (options.trace) |tr| {
+                            const status_str = if (res.status == .succeeded)
+                                "succeeded"
+                            else if (scheduler.canceled and std.mem.eql(u8, res.@"error", "canceled"))
+                                "canceled"
+                            else
+                                "failed";
+                            const reason_opt = if (res.status == .succeeded) null else res.@"error";
+                            try tr.recordNodeAttempt(
+                                arena,
+                                completion.index,
+                                node.id,
+                                node.type,
+                                completion.attempt,
+                                completion.ts_us,
+                                completion.dur_us,
+                                status_str,
+                                reason_opt,
+                                owned.usage,
+                            );
+                        }
+                        if (res.status == .succeeded) {
+                            if (node.cache) {
+                                if (options.cache) |cache_store| {
+                                    if (active_cache_keys[completion.index]) |key| {
+                                        try cache_store.put(.{
+                                            .key = key,
+                                            .node_type = node.type,
+                                            .output = res.output,
+                                            .usage = res.usage,
+                                        });
+                                    }
+                                }
+                            }
+                            if (options.on_checkpoint) |sink| {
+                                sink.emit(try scheduler.checkpoint(arena));
+                            }
+                        }
+                    },
+                    .retry => |r| {
+                        if (options.trace) |tr| {
+                            try tr.recordNodeAttempt(
+                                arena,
+                                completion.index,
+                                node.id,
+                                node.type,
+                                completion.attempt,
+                                completion.ts_us,
+                                completion.dur_us,
+                                "retrying",
+                                r.reason,
+                                owned.usage,
+                            );
+                        }
+                        e.logger.log(io, .WARN, "node retrying", .{
+                            .node = r.node,
+                            .type = wf.nodes[r.index].type,
+                            .attempt = r.attempt,
+                            .max_attempts = r.max_attempts,
+                            .backoff_ms = r.delay_ms,
+                            .@"error" = r.reason,
+                        });
+                        const backoff_start_us = elapsedUs(io, run_start);
+                        if (r.delay_ms == 0) {
+                            if (options.trace) |tr| {
+                                try tr.recordRetryBackoff(
+                                    arena,
+                                    r.index,
+                                    r.node,
+                                    node.type,
+                                    completion.attempt,
+                                    0,
+                                    backoff_start_us,
+                                    1,
+                                    r.reason,
+                                );
+                            }
+                            _ = try scheduler.releaseRetry(arena, r.index);
+                        } else {
+                            if (tasks.concurrent(io, waitRetryTimer, .{ io, &events, r.index, r.delay_ms })) |_| {
+                                if (options.trace != null) {
+                                    pending_backoffs[r.index] = .{
+                                        .active = true,
+                                        .attempt = completion.attempt,
+                                        .delay_ms = r.delay_ms,
+                                        .start_us = backoff_start_us,
+                                        .reason = r.reason,
+                                    };
+                                }
+                            } else |_| {
+                                if (options.trace) |tr| {
+                                    try tr.recordRetryBackoff(
+                                        arena,
+                                        r.index,
+                                        r.node,
+                                        node.type,
+                                        completion.attempt,
+                                        r.delay_ms,
+                                        backoff_start_us,
+                                        1,
+                                        r.reason,
+                                    );
+                                }
+                                _ = try scheduler.releaseRetry(arena, r.index);
+                            }
+                        }
+                    },
+                }
+            },
+        }
     }
 
-    return scheduler.finish(arena);
+    while (scheduler.takeSkipped()) |sk| {
+        e.logger.log(io, .INFO, "node skipped", .{
+            .node = sk.node,
+            .type = wf.nodes[sk.index].type,
+            .reason = sk.reason,
+        });
+        if (options.trace) |tr| {
+            try tr.recordSkip(arena, sk.index, sk.node, wf.nodes[sk.index].type, elapsedUs(io, run_start), sk.reason);
+        }
+    }
+
+    const report = try scheduler.finish(arena);
+    if (options.trace) |tr| {
+        const end_us = elapsedUs(io, run_start);
+        for (pending_backoffs, 0..) |pb, idx| {
+            if (pb.active) {
+                try tr.recordRetryBackoff(
+                    arena,
+                    idx,
+                    wf.nodes[idx].id,
+                    wf.nodes[idx].type,
+                    pb.attempt,
+                    pb.delay_ms,
+                    pb.start_us,
+                    end_us -| pb.start_us,
+                    pb.reason,
+                );
+            }
+        }
+        for (graph.order) |idx| {
+            const st = if (scheduler.results[idx]) |r| r.status else .skipped;
+            if (st == .skipped and scheduler.skip_kind[idx] != .condition) {
+                const reason = if (scheduler.skip_kind[idx] == .dependency)
+                    "upstream dependency failed"
+                else
+                    "canceled";
+                try tr.recordSkip(arena, idx, wf.nodes[idx].id, wf.nodes[idx].type, end_us, reason);
+            }
+        }
+        try tr.recordWorkflowSpan(arena, wf.name, end_us, report);
+    }
+    return report;
 }
 
 fn cloneOutcome(arena: Allocator, raw: Executor.Outcome) Allocator.Error!Executor.Outcome {
@@ -137,32 +441,60 @@ fn cloneOutcome(arena: Allocator, raw: Executor.Outcome) Allocator.Error!Executo
     };
 }
 
+fn waitRetryTimer(io: Io, events: *Io.Queue(EngineEvent), index: usize, delay_ms: u64) void {
+    io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake) catch return;
+    events.putOneUncancelable(io, .{ .retry_ready = index }) catch unreachable;
+}
+
 fn runNode(
     e: Engine,
     io: Io,
-    done: *Io.Queue(NodeCompletion),
+    events: *Io.Queue(EngineEvent),
+    run_start: Io.Timestamp,
     job: Scheduler.Job,
 ) void {
     var task_arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
-    const outcome = e.execute(task_arena.allocator(), io, job.node, job.inputs);
-    done.putOneUncancelable(io, .{
+    const ts_us = elapsedUs(io, run_start);
+    const attempt_start: Io.Timestamp = .now(io, .awake);
+    const outcome = e.execute(task_arena.allocator(), io, job);
+    const dur_us = elapsedUs(io, attempt_start);
+    events.putOneUncancelable(io, .{ .node_done = .{
         .index = job.index,
+        .attempt = job.attempt,
+        .ts_us = ts_us,
+        .dur_us = dur_us,
         .outcome = outcome,
         .task_arena = task_arena,
-    }) catch unreachable; // Never closed.
+    } }) catch unreachable; // Never closed.
 }
 
-fn execute(e: Engine, arena: Allocator, io: Io, node: workflow.Node, inputs: []const Executor.Input) Executor.Outcome {
-    e.logger.log(io, .INFO, "node started", .{ .node = node.id, .type = node.type });
+fn execute(e: Engine, arena: Allocator, io: Io, job: Scheduler.Job) Executor.Outcome {
+    const node = job.node;
+    if (job.attempt > 1) {
+        e.logger.log(io, .INFO, "node started", .{ .node = node.id, .type = node.type, .attempt = job.attempt });
+    } else {
+        e.logger.log(io, .INFO, "node started", .{ .node = node.id, .type = node.type });
+    }
     const start: Io.Timestamp = .now(io, .awake);
     const executor = e.executors.get(node.type).?; // Checked by validate.
 
-    const outcome: Executor.Outcome = executor.execute(arena, io, .{
+    const outcome: Executor.Outcome = executeWithTimeout(executor, arena, io, .{
         .node_id = node.id,
         .with = node.with,
-        .inputs = inputs,
-    }) catch |err| failureFrom(err);
+        .inputs = job.inputs,
+        .workflow_inputs = job.workflow_inputs,
+    }, node.timeout_ms) catch |err| failureFrom(err);
 
+    return finishExecuteLog(e, io, node, start, outcome);
+}
+
+fn finishExecuteLog(
+    e: Engine,
+    io: Io,
+    node: workflow.Node,
+    start: Io.Timestamp,
+    outcome: Executor.Outcome,
+) Executor.Outcome {
     const duration = start.untilNow(io, .awake);
     if (outcome.failure) |message| {
         logOutcome(e.logger, io, .ERROR, "node failed", node, duration, outcome.usage, message);
@@ -170,6 +502,54 @@ fn execute(e: Engine, arena: Allocator, io: Io, node: workflow.Node, inputs: []c
     }
     logOutcome(e.logger, io, .INFO, "node succeeded", node, duration, outcome.usage, null);
     return outcome;
+}
+
+fn executeWithTimeout(
+    executor: Executor,
+    arena: Allocator,
+    io: Io,
+    request: Executor.Request,
+    timeout_ms: ?u64,
+) Executor.ExecuteError!Executor.Outcome {
+    const tms = timeout_ms orelse return executor.execute(arena, io, request);
+
+    const Race = union(enum) {
+        done: Executor.ExecuteError!Executor.Outcome,
+        timeout: Io.Cancelable!void,
+    };
+    var buffer: [2]Race = undefined;
+    var select: Io.Select(Race) = .init(io, &buffer);
+    defer select.cancelDiscard();
+
+    select.concurrent(.timeout, sleepTimeout, .{ io, tms }) catch {
+        return executor.execute(arena, io, request);
+    };
+    select.concurrent(.done, Executor.execute, .{ executor, arena, io, request }) catch {
+        return .{ .failure = "cannot start task" };
+    };
+
+    var finished: ?(Executor.ExecuteError!Executor.Outcome) = null;
+    var timed_out = false;
+    var ev: ?Race = try select.await();
+    while (ev) |r| : (ev = select.cancel()) switch (r) {
+        .done => |res| {
+            if (!timed_out) finished = res;
+        },
+        .timeout => |res| {
+            if (res) |_| {
+                if (finished == null) timed_out = true;
+            } else |_| {}
+        },
+    };
+
+    if (timed_out) {
+        return .{ .failure = try std.fmt.allocPrint(arena, "timed out after {d}ms", .{tms}) };
+    }
+    return finished orelse error.Canceled;
+}
+
+fn sleepTimeout(io: Io, ms: u64) Io.Cancelable!void {
+    try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
 }
 
 fn logOutcome(
@@ -229,6 +609,7 @@ fn failureFrom(err: Executor.ExecuteError) Executor.Outcome {
 }
 
 const testing = std.testing;
+const template_exec = @import("executor/template.zig");
 
 /// An executor that calls `func`, with any state the test needs in `context`.
 fn Fake(Context: type, func: fn (*Context, Allocator, Io, Executor.Request) Executor.ExecuteError!Executor.Outcome) type {
@@ -442,4 +823,702 @@ test "logs usage and resumes from checkpoint without re-running succeeded nodes"
     try testing.expectEqual(12, report.total_input_tokens);
     try testing.expectEqual(34, report.total_output_tokens);
     try testing.expect(std.mem.indexOf(u8, log_writer.buffered(), "model=claude-sonnet input_tokens=12 output_tokens=34") != null);
+}
+
+test "enforces per-node timeout_ms while sibling branches complete and emits incremental checkpoints" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const Nothing = struct {};
+    var ctx: Nothing = .{};
+    var engine = testEngine(3, Fake(Nothing, struct {
+        fn f(_: *Nothing, _: Allocator, io: Io, r: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            if (std.mem.eql(u8, r.node_id, "hung")) {
+                try io.sleep(.fromSeconds(60), .awake);
+                return .{ .output = "never" };
+            }
+            return .{ .output = "ok" };
+        }
+    }.f).executor(&ctx));
+    defer engine.executors.deinit(testing.allocator);
+
+    const CpTracker = struct {
+        calls: usize = 0,
+        last_count: usize = 0,
+
+        fn onCheckpoint(ptr: ?*anyopaque, results: []const Result) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            self.calls += 1;
+            self.last_count = results.len;
+        }
+    };
+    var tracker: CpTracker = .{};
+
+    var diag: []const u8 = "";
+    const report = try engine.runOptions(a, testing.io, .{
+        .name = "timeouts",
+        .nodes = &.{
+            .{ .id = "hung", .type = "fake", .timeout_ms = 20 },
+            .{ .id = "after_hung", .type = "fake", .depends_on = &.{"hung"} },
+            .{ .id = "fast", .type = "fake" },
+            .{ .id = "after_fast", .type = "fake", .depends_on = &.{"fast"} },
+        },
+    }, .{
+        .on_checkpoint = .{ .ptr = &tracker, .writeFn = CpTracker.onCheckpoint },
+    }, &diag);
+
+    try testing.expect(!report.succeeded());
+    try expectStatus(report, "hung", .failed);
+    try expectStatus(report, "after_hung", .skipped);
+    try expectStatus(report, "fast", .succeeded);
+    try expectStatus(report, "after_fast", .succeeded);
+    try testing.expectEqualStrings("timed out after 20ms", report.results[0].@"error");
+    try testing.expectEqual(2, tracker.calls);
+    try testing.expectEqual(2, tracker.last_count);
+}
+
+test "retries transient failures with non-blocking backoff and cancels cleanly mid-backoff" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var flaky_calls: std.atomic.Value(u32) = .init(0);
+    var engine = testEngine(2, Fake(std.atomic.Value(u32), struct {
+        fn f(counter: *std.atomic.Value(u32), _: Allocator, _: Io, r: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            if (std.mem.eql(u8, r.node_id, "flaky")) {
+                const n = counter.fetchAdd(1, .seq_cst) + 1;
+                if (n < 3) return .{ .failure = "temporary upstream 503" };
+                return .{ .output = "recovered" };
+            }
+            return .{ .output = "sibling-ok" };
+        }
+    }.f).executor(&flaky_calls));
+    defer engine.executors.deinit(testing.allocator);
+
+    var diag: []const u8 = "";
+    const report = try engine.run(a, io, .{
+        .name = "retry-ok",
+        .nodes = &.{
+            .{ .id = "flaky", .type = "fake", .retry = .{ .max_attempts = 3, .backoff_ms = 10 } },
+            .{ .id = "sibling", .type = "fake" },
+            .{ .id = "join", .type = "fake", .depends_on = &.{ "flaky", "sibling" } },
+        },
+    }, &diag);
+    try testing.expect(report.succeeded());
+    try testing.expectEqual(3, flaky_calls.load(.seq_cst));
+    try testing.expectEqual(3, report.results[0].attempts);
+
+    // Cancelation while sleeping in retry backoff must return promptly without hanging.
+    var fail_once: Io.Event = .unset;
+    var engine2 = testEngine(1, Fake(Io.Event, struct {
+        fn f(ev: *Io.Event, _: Allocator, task_io: Io, _: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            ev.set(task_io);
+            return .{ .failure = "always fails" };
+        }
+    }.f).executor(&fail_once));
+    defer engine2.executors.deinit(testing.allocator);
+
+    const wf_sleep: workflow.Workflow = .{
+        .name = "cancel-backoff",
+        .nodes = &.{.{
+            .id = "slow_retry",
+            .type = "fake",
+            .retry = .{ .max_attempts = 5, .backoff_ms = 60_000 },
+        }},
+    };
+    var fut = try io.concurrent(run, .{ engine2, a, io, wf_sleep, &diag });
+    fail_once.waitUncancelable(io);
+    try io.sleep(.fromMilliseconds(10), .awake);
+    const canceled_rep = try fut.cancel(io);
+    try testing.expect(canceled_rep.canceled);
+    try expectStatus(canceled_rep, "slow_retry", .failed);
+}
+
+test "validates workflow inputs, when cross-refs, and template input refs upfront and skips untaken branches under TSan" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const State = struct {
+        untaken_called: std.atomic.Value(u32) = .init(0),
+        flaky_attempts: std.atomic.Value(u32) = .init(0),
+    };
+    var state: State = .{};
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{
+                "fake",
+                Fake(State, struct {
+                    fn f(st: *State, exec_a: Allocator, _: Io, r: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+                        if (std.mem.eql(u8, r.node_id, "untaken")) {
+                            _ = st.untaken_called.fetchAdd(1, .seq_cst);
+                            return .{ .output = "BUG" };
+                        }
+                        if (std.mem.eql(u8, r.node_id, "taken_flaky")) {
+                            const n = st.flaky_attempts.fetchAdd(1, .seq_cst) + 1;
+                            if (n < 2) return .{ .failure = "transient" };
+                            return .{ .output = try std.fmt.allocPrint(exec_a, "branch:{s}", .{r.workflow_inputs[0].output}) };
+                        }
+                        return .{ .output = "{\"route\":\"taken\"}" };
+                    }
+                }.f).executor(&state),
+            },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    // 1. Rejects when.node not in depends_on upfront.
+    const bad_when_node = try workflow.parse(a,
+        \\name: bad-when
+        \\nodes:
+        \\  - id: a
+        \\    type: fake
+        \\  - id: b
+        \\    type: fake
+        \\    when: { node: a, equals: ok }
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(a, bad_when_node, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "must be listed in depends_on") != null);
+
+    // 2. Rejects when.input not declared in wf.inputs upfront.
+    const bad_when_in = try workflow.parse(a,
+        \\name: bad-when-in
+        \\nodes:
+        \\  - id: a
+        \\    type: fake
+        \\    when: { input: undeclared, equals: x }
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(a, bad_when_in, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "not declared in workflow inputs") != null);
+
+    // 3. Rejects undefined {{inputs.missing}} in template upfront.
+    const bad_tpl_ref = try workflow.parse(a,
+        \\name: bad-tpl
+        \\inputs:
+        \\  env: { type: string }
+        \\nodes:
+        \\  - id: t
+        \\    type: template
+        \\    with:
+        \\      template: "Deploy to {{inputs.missing}}"
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(a, bad_tpl_ref, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "inputs.missing") != null);
+
+    // 4. Full concurrent run with workflow inputs, when, retry, and join:any.
+    const wf = try workflow.parse(a,
+        \\name: branch-run
+        \\inputs:
+        \\  env: { type: string }
+        \\nodes:
+        \\  - id: route
+        \\    type: fake
+        \\  - id: untaken
+        \\    type: fake
+        \\    depends_on: [route]
+        \\    when: { node: route, pointer: /route, equals: other }
+        \\  - id: taken_flaky
+        \\    type: fake
+        \\    depends_on: [route]
+        \\    when: { node: route, pointer: /route, equals: taken }
+        \\    retry: { max_attempts: 2, backoff_ms: 5 }
+        \\  - id: summary
+        \\    type: template
+        \\    depends_on: [untaken, taken_flaky]
+        \\    join: any
+        \\    with:
+        \\      template: "[{{inputs.env}}] {{taken_flaky}}"
+    , &diag);
+
+    // Missing required input `env` fails upfront before any executor runs!
+    try testing.expectError(error.InvalidWorkflow, engine.runOptions(a, io, wf, .{}, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "missing required workflow input \"env\"") != null);
+    try testing.expectEqual(0, state.flaky_attempts.load(.seq_cst));
+
+    var runtime_inputs: std.json.ObjectMap = .empty;
+    try runtime_inputs.put(a, "env", .{ .string = "prod" });
+    const report = try engine.runOptions(a, io, wf, .{ .inputs = runtime_inputs }, &diag);
+    try testing.expect(report.succeeded());
+    try testing.expectEqual(0, state.untaken_called.load(.seq_cst));
+    try testing.expectEqual(2, state.flaky_attempts.load(.seq_cst));
+    try testing.expectEqual(1, report.skipped);
+    try testing.expectEqual(1, report.condition_skipped);
+    try testing.expectEqualStrings("[prod] branch:prod", report.results[3].output);
+}
+
+test "executes diamond conditional router with when, join:any, and coalesce under TSan" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "template", template_exec.executor },
+            .{ "coalesce", @import("executor/coalesce.zig").executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    // Rejects coalesce prefer referencing a node not in depends_on upfront.
+    const bad_coalesce = try workflow.parse(a,
+        \\name: bad-coalesce
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+        \\    with: { template: "ok" }
+        \\  - id: m
+        \\    type: coalesce
+        \\    depends_on: [a]
+        \\    with: { prefer: [a, ghost] }
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(a, bad_coalesce, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "must be listed in depends_on") != null);
+
+    const wf = try workflow.parse(a,
+        \\name: router
+        \\inputs:
+        \\  route: { type: string }
+        \\nodes:
+        \\  - id: alpha
+        \\    type: template
+        \\    when: { input: route, equals: alpha }
+        \\    with: { template: "ALPHA" }
+        \\  - id: beta
+        \\    type: template
+        \\    when: { input: route, equals: beta }
+        \\    with: { template: "BETA" }
+        \\  - id: merged
+        \\    type: coalesce
+        \\    depends_on: [alpha, beta]
+        \\    join: any
+        \\    with:
+        \\      prefer: [alpha, beta]
+        \\      format: json
+    , &diag);
+
+    var in_map: std.json.ObjectMap = .empty;
+    try in_map.put(a, "route", .{ .string = "beta" });
+    const rep = try engine.runOptions(a, io, wf, .{ .inputs = in_map }, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expectEqual(1, rep.condition_skipped);
+    try testing.expectEqualStrings("{\"source\":\"beta\",\"value\":\"BETA\"}", rep.results[2].output);
+}
+
+test "records Chrome Trace Event timeline across parallel branches, retry backoff, and condition-skips under TSan" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const State = struct {
+        flaky_attempts: std.atomic.Value(usize) = .init(0),
+
+        fn run(s: *@This(), _: Allocator, task_io: Io, req: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            if (std.mem.eql(u8, req.node_id, "parallel_a")) {
+                task_io.sleep(.fromMilliseconds(4), .awake) catch return error.Canceled;
+                return .{
+                    .output = "A_SECRET_OUTPUT",
+                    .usage = .{ .model = "gpt-4o-mini", .input_tokens = 30, .output_tokens = 12 },
+                };
+            }
+            if (std.mem.eql(u8, req.node_id, "parallel_flaky")) {
+                const n = s.flaky_attempts.fetchAdd(1, .seq_cst);
+                task_io.sleep(.fromMilliseconds(2), .awake) catch return error.Canceled;
+                if (n == 0) return .{ .failure = "HTTP 503 overloaded" };
+                return .{
+                    .output = "B_SECRET_OUTPUT",
+                    .usage = .{ .model = "text-embedding-3-small", .input_tokens = 18 },
+                };
+            }
+            return .{ .output = "ok" };
+        }
+    };
+
+    var state: State = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "fake", Fake(State, State.run).executor(&state) },
+            .{ "template", template_exec.executor },
+            .{ "coalesce", @import("executor/coalesce.zig").executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: traced-dag
+        \\inputs:
+        \\  secret_token: { type: string }
+        \\nodes:
+        \\  - id: parallel_a
+        \\    type: fake
+        \\  - id: parallel_flaky
+        \\    type: fake
+        \\    retry: { max_attempts: 2, backoff_ms: 5 }
+        \\  - id: untaken_branch
+        \\    type: template
+        \\    depends_on: [parallel_a]
+        \\    when: { input: secret_token, equals: never }
+        \\    with: { template: "{{inputs.secret_token}}" }
+        \\  - id: merge
+        \\    type: coalesce
+        \\    depends_on: [untaken_branch, parallel_flaky]
+        \\    join: any
+        \\    with: { prefer: [untaken_branch, parallel_flaky] }
+    , &diag);
+
+    var in_map: std.json.ObjectMap = .empty;
+    try in_map.put(a, "secret_token", .{ .string = "SUPER_SECRET_INPUT_VALUE" });
+    var trace: Trace = .empty;
+    const report = try engine.runOptions(a, io, wf, .{
+        .inputs = in_map,
+        .trace = &trace,
+    }, &diag);
+    try testing.expect(report.succeeded());
+
+    const json = try trace.toJson(a);
+    // Must not leak input values or raw node outputs in trace metadata!
+    try testing.expect(std.mem.indexOf(u8, json, "SUPER_SECRET_INPUT_VALUE") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "A_SECRET_OUTPUT") == null);
+    try testing.expect(std.mem.indexOf(u8, json, "B_SECRET_OUTPUT") == null);
+
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const evs = parsed.object.get("traceEvents").?.array.items;
+
+    var saw_retrying = false;
+    var saw_backoff = false;
+    var saw_skip = false;
+    var saw_workflow = false;
+    var saw_tokens = false;
+    for (evs) |ev| {
+        const cat = ev.object.get("cat").?.string;
+        const args = ev.object.get("args").?.object;
+        if (std.mem.eql(u8, cat, "node")) {
+            const st = args.get("status").?.string;
+            if (std.mem.eql(u8, st, "retrying")) saw_retrying = true;
+            if (args.get("input_tokens")) |tok| {
+                if (tok.integer == 30) saw_tokens = true;
+            }
+        } else if (std.mem.eql(u8, cat, "retry")) {
+            saw_backoff = true;
+            try testing.expectEqual(@as(i64, 5), args.get("backoff_ms").?.integer);
+        } else if (std.mem.eql(u8, cat, "skip")) {
+            saw_skip = true;
+            try testing.expectEqualStrings("when condition false", args.get("reason").?.string);
+        } else if (std.mem.eql(u8, cat, "workflow")) {
+            saw_workflow = true;
+            try testing.expectEqualStrings("succeeded", args.get("status").?.string);
+            try testing.expectEqual(@as(i64, 48), args.get("input_tokens").?.integer);
+            try testing.expectEqual(@as(i64, 12), args.get("output_tokens").?.integer);
+            try testing.expectEqual(@as(i64, 1), args.get("condition_skipped").?.integer);
+        }
+    }
+    try testing.expect(saw_retrying);
+    try testing.expect(saw_backoff);
+    try testing.expect(saw_skip);
+    try testing.expect(saw_workflow);
+    try testing.expect(saw_tokens);
+}
+
+test "memoizes cache:true nodes across runs, invalidates on input change, skips failed nodes, and composes with resume and outputs under TSan" {
+    const io = testing.io;
+    var setup_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer setup_arena.deinit();
+    const sa = setup_arena.allocator();
+
+    const State = struct {
+        embed_calls: std.atomic.Value(u32) = .init(0),
+        fail_next: std.atomic.Value(bool) = .init(false),
+
+        fn run(s: *@This(), task_arena: Allocator, _: Io, req: Executor.Request) !Executor.Outcome {
+            _ = s.embed_calls.fetchAdd(1, .seq_cst);
+            if (s.fail_next.load(.seq_cst)) {
+                return .{ .failure = "transient upstream outage" };
+            }
+            var q: []const u8 = "";
+            for (req.workflow_inputs) |wi| {
+                if (std.mem.eql(u8, wi.node, "query")) q = wi.output;
+            }
+            return .{
+                .output = try std.fmt.allocPrint(task_arena, "{{\"vec\":\"emb:{s}\"}}", .{q}),
+                .usage = .{ .model = "text-embedding-3-small", .input_tokens = 25, .output_tokens = 0 },
+            };
+        }
+    };
+
+    var state: State = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "fake_embed", Fake(State, State.run).executor(&state) },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    // Upfront validation rejects outputs referencing nonexistent nodes.
+    const bad_out_wf = try workflow.parse(sa,
+        \\name: bad-outputs
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+        \\    with: { template: "hi" }
+        \\outputs:
+        \\  broken: ghost
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(sa, bad_out_wf, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "unknown node \"ghost\"") != null);
+
+    const wf = try workflow.parse(sa,
+        \\name: cached-rag
+        \\inputs:
+        \\  query: { type: string }
+        \\nodes:
+        \\  - id: embed
+        \\    type: fake_embed
+        \\    cache: true
+        \\  - id: answer
+        \\    type: template
+        \\    depends_on: [embed]
+        \\    cache: true
+        \\    with:
+        \\      template: "Result={{embed}}"
+        \\outputs:
+        \\  vector:
+        \\    node: embed
+        \\    pointer: /vec
+        \\  summary: answer
+    , &diag);
+
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+
+    // 1. Failed node must NOT enter the cache.
+    state.fail_next.store(true, .seq_cst);
+    {
+        var run_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var in_map: std.json.ObjectMap = .empty;
+        try in_map.put(ra, "query", .{ .string = "zig" });
+        const rep = try engine.runOptions(ra, io, wf, .{ .inputs = in_map, .cache = &cache }, &diag);
+        try testing.expect(!rep.succeeded());
+        try testing.expectEqual(@as(usize, 0), cache.count());
+        try testing.expectEqual(@as(u32, 1), state.embed_calls.load(.seq_cst));
+    }
+
+    // 2. Successful run populates cache (entries outlive run_arena!) and projects outputs.
+    state.fail_next.store(false, .seq_cst);
+    {
+        var run_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var in_map: std.json.ObjectMap = .empty;
+        try in_map.put(ra, "query", .{ .string = "zig" });
+        const rep = try engine.runOptions(ra, io, wf, .{ .inputs = in_map, .cache = &cache }, &diag);
+        try testing.expect(rep.succeeded());
+        try testing.expectEqual(@as(usize, 0), rep.cached);
+        try testing.expectEqual(@as(u64, 25), rep.total_input_tokens);
+        try testing.expectEqual(@as(usize, 2), cache.count());
+        try testing.expectEqual(@as(u32, 2), state.embed_calls.load(.seq_cst));
+        try testing.expectEqual(@as(usize, 2), rep.outputs.len);
+        try testing.expectEqualStrings("emb:zig", rep.outputs[0].value);
+    }
+
+    // 3. Repeat run with identical inputs hits cache without invoking executors or double-counting tokens.
+    {
+        var run_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var in_map: std.json.ObjectMap = .empty;
+        try in_map.put(ra, "query", .{ .string = "zig" });
+        var tr: Trace = .empty;
+        const rep = try engine.runOptions(ra, io, wf, .{
+            .inputs = in_map,
+            .cache = &cache,
+            .trace = &tr,
+        }, &diag);
+        try testing.expect(rep.succeeded());
+        try testing.expectEqual(@as(u32, 2), state.embed_calls.load(.seq_cst));
+        try testing.expectEqual(@as(usize, 2), rep.cached);
+        try testing.expectEqual(@as(u64, 0), rep.total_input_tokens);
+        try testing.expect(rep.results[0].cached);
+        try testing.expectEqual(@as(u32, 0), rep.results[0].attempts);
+        try testing.expectEqualStrings("text-embedding-3-small", rep.results[0].usage.model);
+        try testing.expectEqualStrings("emb:zig", rep.outputs[0].value);
+
+        const trace_json = try tr.toJson(ra);
+        try testing.expect(std.mem.indexOf(u8, trace_json, "\"cat\":\"cache\"") != null);
+        try testing.expect(std.mem.indexOf(u8, trace_json, "\"cached_nodes\":2") != null);
+    }
+
+    // 4. Changed input invalidates content-addressed key and re-executes.
+    {
+        var run_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var in_map: std.json.ObjectMap = .empty;
+        try in_map.put(ra, "query", .{ .string = "wasm" });
+        const rep = try engine.runOptions(ra, io, wf, .{ .inputs = in_map, .cache = &cache }, &diag);
+        try testing.expect(rep.succeeded());
+        try testing.expectEqual(@as(u32, 3), state.embed_calls.load(.seq_cst));
+        try testing.expectEqual(@as(usize, 0), rep.cached);
+        try testing.expectEqual(@as(usize, 4), cache.count());
+        try testing.expectEqualStrings("emb:wasm", rep.outputs[0].value);
+    }
+
+    // 5. Resume + Cache composition: seeded node from resume_from feeds cached downstream node.
+    {
+        var run_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer run_arena.deinit();
+        const ra = run_arena.allocator();
+        var in_map: std.json.ObjectMap = .empty;
+        try in_map.put(ra, "query", .{ .string = "wasm" });
+        const seeded = [_]Result{.{
+            .node = "embed",
+            .status = .succeeded,
+            .output = "{\"vec\":\"emb:wasm\"}",
+            .attempts = 1,
+        }};
+        const rep = try engine.runOptions(ra, io, wf, .{
+            .inputs = in_map,
+            .resume_from = &seeded,
+            .cache = &cache,
+        }, &diag);
+        try testing.expect(rep.succeeded());
+        try testing.expectEqual(@as(u32, 3), state.embed_calls.load(.seq_cst));
+        try testing.expect(!rep.results[0].cached);
+        try testing.expect(rep.results[1].cached);
+        try testing.expectEqual(@as(usize, 1), rep.cached);
+    }
+}
+
+test "chains mock embed, rank, switch, template, and declared outputs under TSan" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const rank_exec = @import("executor/rank.zig");
+    const switch_exec = @import("executor/switch.zig");
+
+    const EmbedMock = struct {
+        fn run(_: *@This(), _: Allocator, _: Io, req: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            for (req.workflow_inputs) |wi| {
+                if (std.mem.eql(u8, wi.node, "topic") and std.mem.eql(u8, wi.output, "wasm")) {
+                    return .{ .output = "{\"embedding\":[0.0,1.0,0.0]}" };
+                }
+            }
+            return .{ .output = "{\"embedding\":[1.0,0.0,0.0]}" };
+        }
+    };
+
+    var mock: EmbedMock = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "mock_embed", Fake(EmbedMock, EmbedMock.run).executor(&mock) },
+            .{ "rank", rank_exec.executor },
+            .{ "switch", switch_exec.executor },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    // Upfront cross-ref checks catch missing depends_on for `rank` and `switch`.
+    const bad_ref_wf = try workflow.parse(a,
+        \\name: bad-rank-deps
+        \\nodes:
+        \\  - id: q
+        \\    type: mock_embed
+        \\  - id: r
+        \\    type: rank
+        \\    with:
+        \\      query_from: q
+        \\      candidates:
+        \\        - { id: a, text: hi, vector: [1.0] }
+    , &diag);
+    try testing.expectError(error.InvalidWorkflow, engine.validate(a, bad_ref_wf, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "query_from") != null);
+
+    const wf = try workflow.parse(a,
+        \\name: semantic-switch-pipeline
+        \\inputs:
+        \\  topic: { type: string, default: zig }
+        \\  tier: { type: string, default: pro }
+        \\nodes:
+        \\  - id: route_prompt
+        \\    type: switch
+        \\    with:
+        \\      on: "{{inputs.tier}}"
+        \\      cases:
+        \\        free: "Brief:"
+        \\        pro: "Detailed:"
+        \\      default: "Standard:"
+        \\  - id: q_vec
+        \\    type: mock_embed
+        \\  - id: top_doc
+        \\    type: rank
+        \\    depends_on: [q_vec]
+        \\    with:
+        \\      metric: cosine
+        \\      query_from: q_vec
+        \\      candidates:
+        \\        - { id: doc_zig, text: "Zig 0.16 sans-IO scheduler", vector: [0.95, 0.05, 0.0] }
+        \\        - { id: doc_wasm, text: "Browser WASM zero-hop DAGs", vector: [0.05, 0.95, 0.0] }
+        \\      top_k: 1
+        \\      output_format: top
+        \\  - id: summary
+        \\    type: template
+        \\    depends_on: [route_prompt, top_doc]
+        \\    with:
+        \\      template: "{{route_prompt}} {{top_doc}}"
+        \\outputs:
+        \\  best_id:
+        \\    node: top_doc
+        \\    pointer: /id
+        \\  best_text:
+        \\    node: top_doc
+        \\    pointer: /text
+        \\  rendered: summary
+    , &diag);
+
+    var in_map: std.json.ObjectMap = .empty;
+    try in_map.put(a, "topic", .{ .string = "wasm" });
+    try in_map.put(a, "tier", .{ .string = "pro" });
+
+    const rep = try engine.runOptions(a, io, wf, .{ .inputs = in_map }, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expectEqual(@as(usize, 3), rep.outputs.len);
+    try testing.expectEqualStrings("doc_wasm", rep.outputs[0].value);
+    try testing.expectEqualStrings("Browser WASM zero-hop DAGs", rep.outputs[1].value);
+    try testing.expect(std.mem.startsWith(u8, rep.outputs[2].value, "Detailed: "));
 }

@@ -37,11 +37,13 @@ pub fn custom(transport: *const http_transport.Transport) Executor {
 
 const default_vtable: Executor.VTable = .{
     .validate = validateVTable,
+    .validateReferences = validateReferencesVTable,
     .execute = executeSystem,
 };
 
 const custom_vtable: Executor.VTable = .{
     .validate = validateVTable,
+    .validateReferences = validateReferencesVTable,
     .execute = executeCustom,
 };
 
@@ -104,10 +106,13 @@ fn validateTemplateText(arena: Allocator, text: []const u8) Allocator.Error!?[]c
     return template.validateConfig(arena, m);
 }
 
-fn renderText(arena: Allocator, text: []const u8, inputs: []const Executor.Input) Allocator.Error!Executor.Outcome {
-    var m: std.json.ObjectMap = .empty;
-    try m.put(arena, "template", .{ .string = text });
-    return template.eval(arena, .{ .node_id = "http", .with = m, .inputs = inputs });
+fn renderText(
+    arena: Allocator,
+    text: []const u8,
+    inputs: []const Executor.Input,
+    workflow_inputs: []const Executor.Input,
+) Allocator.Error!Executor.Outcome {
+    return template.renderText(arena, text, inputs, workflow_inputs);
 }
 
 fn parseMethod(s: []const u8) ?std.http.Method {
@@ -118,6 +123,15 @@ fn parseMethod(s: []const u8) ?std.http.Method {
     if (std.mem.eql(u8, s, "DELETE")) return .DELETE;
     if (std.mem.eql(u8, s, "HEAD")) return .HEAD;
     return null;
+}
+
+/// Checks upfront that the placeholders in this node's options can be resolved.
+pub fn validateConfigReferences(arena: Allocator, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
+    return template.validateOptionReferences(arena, with, &.{ "url", "body" }, refs);
+}
+
+fn validateReferencesVTable(_: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
+    return validateConfigReferences(arena, with, refs);
 }
 
 fn validateVTable(_: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8 {
@@ -139,7 +153,7 @@ fn runWith(
     io: Io,
     request: Executor.Request,
 ) Executor.ExecuteError!Executor.Outcome {
-    const url_rendered = try renderText(arena, request.with.get("url").?.string, request.inputs);
+    const url_rendered = try renderText(arena, request.with.get("url").?.string, request.inputs, request.workflow_inputs);
     if (url_rendered.failure) |msg| return .{ .failure = msg };
 
     const method: std.http.Method = if (request.with.get("method")) |m| parseMethod(m.string).? else .GET;
@@ -147,7 +161,7 @@ fn runWith(
 
     const body: ?[]const u8 = body: {
         if (request.with.get("body")) |b| {
-            const rendered = try renderText(arena, b.string, request.inputs);
+            const rendered = try renderText(arena, b.string, request.inputs, request.workflow_inputs);
             if (rendered.failure) |msg| return .{ .failure = msg };
             break :body rendered.output;
         }
@@ -235,27 +249,29 @@ test "executes HTTP requests via mock transport with env secrets and reports sta
     var hdrs: std.json.ObjectMap = .empty;
     try hdrs.put(a, "Authorization", .{ .string = "Bearer env:SERVICE_KEY" });
     var with: std.json.ObjectMap = .empty;
-    try with.put(a, "url", .{ .string = "https://api.example.test/v1/{{id}}" });
+    try with.put(a, "url", .{ .string = "https://api.example.test/v1/{{inputs.org}}/{{id}}" });
     try with.put(a, "method", .{ .string = "POST" });
     try with.put(a, "headers", .{ .object = hdrs });
-    try with.put(a, "body", .{ .string = "payload={{id}}" });
+    try with.put(a, "body", .{ .string = "payload={{id}}:{{inputs.org}}" });
 
     try testing.expectEqual(null, try exec.validate(a, with));
     const ok = try exec.execute(a, testing.io, .{
         .node_id = "call",
         .with = with,
         .inputs = &.{.{ .node = "id", .output = "42" }},
+        .workflow_inputs = &.{.{ .node = "org", .output = "acme" }},
     });
     try testing.expectEqual(null, ok.failure);
     try testing.expectEqualStrings("{\"ok\":true}", ok.output);
     try testing.expectEqualStrings("Bearer tok_123", state.last_auth);
-    try testing.expectEqualStrings("payload=42", state.last_body);
+    try testing.expectEqualStrings("payload=42:acme", state.last_body);
 
     state.status = 503;
     const fail = try exec.execute(a, testing.io, .{
         .node_id = "call",
         .with = with,
         .inputs = &.{.{ .node = "id", .output = "42" }},
+        .workflow_inputs = &.{.{ .node = "org", .output = "acme" }},
     });
     try testing.expect(std.mem.indexOf(u8, fail.failure.?, "HTTP 503") != null);
 

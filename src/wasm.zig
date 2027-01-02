@@ -1,21 +1,29 @@
 //! WebAssembly C-ABI and linear-memory session interface for browser runtimes.
 //!
 //! Exposes instant client-side workflow validation, zero-hop in-WASM execution
-//! for portable node types (`template`, `json`, `guard`), and step-driven
-//! generation of worker `submit` / `cancel` frames for remote WebSocket or
-//! local browser Web Workers.
+//! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`),
+//! and step-driven generation of worker `submit` / `cancel` frames for remote
+//! WebSocket or local browser Web Workers.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const Cache = @import("Cache.zig");
 const dag = @import("dag.zig");
 const Executor = @import("Executor.zig");
+const graph_export = @import("graph_export.zig");
+const plan_export = @import("plan_export.zig");
 const protocol = @import("protocol.zig");
 const Scheduler = @import("Scheduler.zig");
+const Trace = @import("Trace.zig");
 const workflow = @import("workflow.zig");
+const coalesce_exec = @import("executor/coalesce.zig");
+const embed_exec = @import("executor/embed.zig");
 const guard_exec = @import("executor/guard.zig");
 const http_exec = @import("executor/http.zig");
 const json_exec = @import("executor/json.zig");
 const llm_exec = @import("executor/llm.zig");
+const rank_exec = @import("executor/rank.zig");
+const switch_exec = @import("executor/switch.zig");
 const template_exec = @import("executor/template.zig");
 const Allocator = std.mem.Allocator;
 
@@ -26,6 +34,14 @@ else
 
 var output_buf: std.ArrayListUnmanaged(u8) = .empty;
 
+const PendingBackoff = struct {
+    active: bool = false,
+    attempt: u32 = 0,
+    delay_ms: u64 = 0,
+    start_us: u64 = 0,
+    reason: []const u8 = "",
+};
+
 const Session = struct {
     id: u32,
     arena: std.heap.ArenaAllocator,
@@ -33,6 +49,14 @@ const Session = struct {
     graph: dag.Graph,
     scheduler: Scheduler,
     local_mask: []bool,
+    cache: ?Cache = null,
+    active_cache_keys: []?[]const u8,
+    trace: ?Trace = null,
+    trace_finalized: bool = false,
+    clock_us: u64 = 0,
+    dispatch_start_us: []u64,
+    dispatch_attempt: []u32,
+    pending_backoffs: []PendingBackoff,
 };
 
 var sessions: std.AutoHashMapUnmanaged(u32, *Session) = .empty;
@@ -65,7 +89,10 @@ fn okJson(arena: Allocator, value: anytype) u32 {
 fn isPortableBuiltin(node_type: []const u8) bool {
     return std.mem.eql(u8, node_type, "template") or
         std.mem.eql(u8, node_type, "json") or
-        std.mem.eql(u8, node_type, "guard");
+        std.mem.eql(u8, node_type, "guard") or
+        std.mem.eql(u8, node_type, "coalesce") or
+        std.mem.eql(u8, node_type, "rank") or
+        std.mem.eql(u8, node_type, "switch");
 }
 
 const BuiltinCheck = union(enum) {
@@ -77,10 +104,25 @@ fn validateBuiltinConfig(arena: Allocator, node_type: []const u8, with: std.json
     if (std.mem.eql(u8, node_type, "template")) return .{ .checked = try template_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "json")) return .{ .checked = try json_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "guard")) return .{ .checked = try guard_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "coalesce")) return .{ .checked = try coalesce_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "rank")) return .{ .checked = try rank_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "switch")) return .{ .checked = try switch_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "http")) return .{ .checked = try http_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "embed")) return .{ .checked = try embed_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "llm")) return .{ .checked = try llm_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "shell")) return .{ .checked = try validateShellConfig(arena, with) };
     return .unknown;
+}
+
+fn validateBuiltinReferences(arena: Allocator, node_type: []const u8, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
+    if (std.mem.eql(u8, node_type, "template")) return template_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "coalesce")) return coalesce_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "rank")) return rank_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "http")) return http_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "embed")) return embed_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "llm")) return llm_exec.validateConfigReferences(arena, with, refs);
+    return null;
 }
 
 fn validateShellConfig(arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8 {
@@ -99,6 +141,9 @@ fn evalPortable(arena: Allocator, node_type: []const u8, req: Executor.Request) 
     if (std.mem.eql(u8, node_type, "template")) return template_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "json")) return json_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "guard")) return guard_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "coalesce")) return coalesce_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "rank")) return rank_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "switch")) return switch_exec.eval(arena, req);
     unreachable;
 }
 
@@ -136,12 +181,18 @@ fn validateWorkflowForWasm(
         error.InvalidGraph => return error.InvalidWorkflow,
         error.OutOfMemory => |oom| return oom,
     };
+    try workflow.validateWhenCrossRefs(arena, wf, diag);
+    try workflow.validateOutputCrossRefs(arena, wf, diag);
 
     for (wf.nodes) |node| {
         const runs_local = isPortableBuiltin(node.type) and containsStr(local_types, node.type);
         switch (try validateBuiltinConfig(arena, node.type, node.with)) {
             .checked => |maybe_problem| {
                 if (maybe_problem) |problem| {
+                    diag.* = try std.fmt.allocPrint(arena, "node \"{s}\": {s}", .{ node.id, problem });
+                    return error.InvalidWorkflow;
+                }
+                if (try validateBuiltinReferences(arena, node.type, node.with, .{ .inputs = wf.inputs, .depends_on = node.depends_on })) |problem| {
                     diag.* = try std.fmt.allocPrint(arena, "node \"{s}\": {s}", .{ node.id, problem });
                     return error.InvalidWorkflow;
                 }
@@ -171,7 +222,7 @@ fn validateWorkflowForWasm(
     return graph;
 }
 
-const default_local_types: []const []const u8 = &.{ "template", "json", "guard" };
+const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch" };
 
 pub export fn dagobert_abi_version() u32 {
     return protocol.protocol_version;
@@ -211,15 +262,44 @@ pub export fn dagobert_validate(
     const a = arena.allocator();
 
     var diag: []const u8 = "";
-    const caps: ?[]const []const u8 = if (caps_ptr != null and caps_len > 0) blk: {
+    var caps: ?[]const []const u8 = null;
+    var check_inputs: ?std.json.ObjectMap = null;
+    if (caps_ptr != null and caps_len > 0) {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, caps_ptr.?[0..caps_len], .{}) catch {
             return failJson("capabilities must be valid JSON");
         };
-        break :blk parseStringList(a, parsed, "capabilities", &diag) catch |err| switch (err) {
-            error.InvalidInput => return failJson(diag),
-            error.OutOfMemory => return failJson("out of memory"),
-        };
-    } else null;
+        switch (parsed) {
+            .array => {
+                caps = parseStringList(a, parsed, "capabilities", &diag) catch |err| switch (err) {
+                    error.InvalidInput => return failJson(diag),
+                    error.OutOfMemory => return failJson("out of memory"),
+                };
+            },
+            .object => |obj| {
+                for (obj.keys()) |key| {
+                    if (std.mem.eql(u8, key, "capabilities")) {
+                        const v = obj.get(key).?;
+                        if (v != .null) {
+                            caps = parseStringList(a, v, "capabilities", &diag) catch |err| switch (err) {
+                                error.InvalidInput => return failJson(diag),
+                                error.OutOfMemory => return failJson("out of memory"),
+                            };
+                        }
+                    } else if (std.mem.eql(u8, key, "inputs")) {
+                        const v = obj.get(key).?;
+                        if (v != .null) {
+                            if (v != .object) return failJson("\"inputs\" must be a JSON object");
+                            check_inputs = v.object;
+                        }
+                    } else {
+                        const msg = std.fmt.allocPrint(a, "unknown validate option \"{s}\"", .{key}) catch return failJson("out of memory");
+                        return failJson(msg);
+                    }
+                }
+            },
+            else => return failJson("\"capabilities\" must be an array of strings or options object"),
+        }
+    }
 
     const wf = workflow.parse(a, yaml_ptr[0..yaml_len], &diag) catch |err| switch (err) {
         error.InvalidWorkflow => return failJson(diag),
@@ -229,12 +309,61 @@ pub export fn dagobert_validate(
         error.InvalidWorkflow => return failJson(diag),
         error.OutOfMemory => return failJson("out of memory"),
     };
+    if (check_inputs) |inp_map| {
+        _ = workflow.resolveInputsJson(a, wf.inputs, inp_map, &diag) catch |err| switch (err) {
+            error.InvalidWorkflow => return failJson(diag),
+            error.OutOfMemory => return failJson("out of memory"),
+        };
+    }
+
+    const InputSummary = struct {
+        name: []const u8,
+        type: []const u8,
+        required: bool,
+        default: ?[]const u8 = null,
+        description: []const u8 = "",
+    };
+    const input_summaries = a.alloc(InputSummary, wf.inputs.len) catch return failJson("out of memory");
+    for (wf.inputs, input_summaries) |inp, *dst| {
+        dst.* = .{
+            .name = inp.name,
+            .type = @tagName(inp.type),
+            .required = inp.required,
+            .default = inp.default,
+            .description = inp.description,
+        };
+    }
+
+    const OutputSummary = struct {
+        name: []const u8,
+        node: []const u8,
+        pointer: ?[]const u8 = null,
+        default: ?[]const u8 = null,
+        optional: bool = false,
+        description: []const u8 = "",
+    };
+    const output_summaries = a.alloc(OutputSummary, wf.outputs.len) catch return failJson("out of memory");
+    for (wf.outputs, output_summaries) |out_spec, *dst| {
+        dst.* = .{
+            .name = out_spec.name,
+            .node = out_spec.node,
+            .pointer = out_spec.pointer,
+            .default = out_spec.default,
+            .optional = out_spec.optional,
+            .description = out_spec.description,
+        };
+    }
 
     const NodeSummary = struct {
         id: []const u8,
         type: []const u8,
         depends_on: []const []const u8,
         execution: []const u8,
+        timeout_ms: ?u64 = null,
+        max_attempts: u32 = 1,
+        join: []const u8 = "all",
+        has_when: bool = false,
+        cache: bool = false,
     };
     const summaries = a.alloc(NodeSummary, wf.nodes.len) catch return failJson("out of memory");
     for (wf.nodes, summaries) |n, *s| {
@@ -243,6 +372,11 @@ pub export fn dagobert_validate(
             .type = n.type,
             .depends_on = n.depends_on,
             .execution = if (isPortableBuiltin(n.type)) "local" else "worker",
+            .timeout_ms = n.timeout_ms,
+            .max_attempts = n.retry.max_attempts,
+            .join = @tagName(n.join),
+            .has_when = n.when != null,
+            .cache = n.cache,
         };
     }
     const order = a.alloc([]const u8, graph.order.len) catch return failJson("out of memory");
@@ -251,8 +385,211 @@ pub export fn dagobert_validate(
     return okJson(a, .{
         .ok = true,
         .name = wf.name,
+        .inputs = input_summaries,
+        .outputs = output_summaries,
         .nodes = summaries,
         .order = order,
+    });
+}
+
+/// Validates a YAML workflow and exports its static DAG representation in
+/// `mermaid` (default), `dot`, or `json` format. `opts` may be empty, a format
+/// name ("mermaid" | "dot" | "json"), or an options JSON object.
+pub export fn dagobert_graph(
+    yaml_ptr: [*]const u8,
+    yaml_len: usize,
+    opts_ptr: ?[*]const u8,
+    opts_len: usize,
+) u32 {
+    var arena: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var diag: []const u8 = "";
+    var format: graph_export.Format = .mermaid;
+    var caps: ?[]const []const u8 = null;
+
+    if (opts_ptr != null and opts_len > 0) {
+        const raw = std.mem.trim(u8, opts_ptr.?[0..opts_len], &std.ascii.whitespace);
+        if (raw.len > 0) {
+            if (raw[0] == '{') {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch {
+                    return failJson("graph options must be valid JSON");
+                };
+                if (parsed != .object) return failJson("graph options must be a JSON object");
+                for (parsed.object.keys()) |key| {
+                    if (std.mem.eql(u8, key, "format")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            if (v != .string) return failJson("\"format\" must be \"mermaid\", \"dot\", or \"json\"");
+                            format = graph_export.parseFormat(v.string) orelse
+                                return failJson("\"format\" must be \"mermaid\", \"dot\", or \"json\"");
+                        }
+                    } else if (std.mem.eql(u8, key, "capabilities")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            caps = parseStringList(a, v, "capabilities", &diag) catch |err| switch (err) {
+                                error.InvalidInput => return failJson(diag),
+                                error.OutOfMemory => return failJson("out of memory"),
+                            };
+                        }
+                    } else {
+                        const msg = std.fmt.allocPrint(a, "unknown graph option \"{s}\"", .{key}) catch return failJson("out of memory");
+                        return failJson(msg);
+                    }
+                }
+            } else {
+                format = graph_export.parseFormat(raw) orelse
+                    return failJson("\"format\" must be \"mermaid\", \"dot\", or \"json\"");
+            }
+        }
+    }
+
+    const wf = workflow.parse(a, yaml_ptr[0..yaml_len], &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const graph = validateWorkflowForWasm(a, wf, caps, default_local_types, &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const rendered = graph_export.render(a, wf, graph, format) catch return failJson("out of memory");
+    return okJson(a, .{
+        .ok = true,
+        .format = @tagName(format),
+        .output = rendered,
+    });
+}
+
+/// Validates a YAML workflow and computes a zero-side-effect topological wave
+/// execution plan in `json` (default) or `text` format.
+pub export fn dagobert_plan(
+    yaml_ptr: [*]const u8,
+    yaml_len: usize,
+    opts_ptr: ?[*]const u8,
+    opts_len: usize,
+) u32 {
+    var arena: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var maybe_cache: ?Cache = null;
+    defer if (maybe_cache) |*mc| mc.deinit();
+
+    var diag: []const u8 = "";
+    var format: plan_export.Format = .json;
+    var caps: ?[]const []const u8 = null;
+    var local_types: []const []const u8 = default_local_types;
+    var provided_inputs: std.json.ObjectMap = .empty;
+    var resume_results: []const Scheduler.Result = &.{};
+
+    if (opts_ptr != null and opts_len > 0) {
+        const raw = std.mem.trim(u8, opts_ptr.?[0..opts_len], &std.ascii.whitespace);
+        if (raw.len > 0) {
+            if (raw[0] == '{') {
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch {
+                    return failJson("plan options must be valid JSON");
+                };
+                if (parsed != .object) return failJson("plan options must be a JSON object");
+                for (parsed.object.keys()) |key| {
+                    if (std.mem.eql(u8, key, "format")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            if (v != .string) return failJson("\"format\" must be \"text\" or \"json\"");
+                            format = plan_export.parseFormat(v.string) orelse
+                                return failJson("\"format\" must be \"text\" or \"json\"");
+                        }
+                    } else if (std.mem.eql(u8, key, "capabilities")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            caps = parseStringList(a, v, "capabilities", &diag) catch |err| switch (err) {
+                                error.InvalidInput => return failJson(diag),
+                                error.OutOfMemory => return failJson("out of memory"),
+                            };
+                        }
+                    } else if (std.mem.eql(u8, key, "local_types")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            local_types = parseStringList(a, v, "local_types", &diag) catch |err| switch (err) {
+                                error.InvalidInput => return failJson(diag),
+                                error.OutOfMemory => return failJson("out of memory"),
+                            };
+                        }
+                    } else if (std.mem.eql(u8, key, "inputs")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            if (v != .object) return failJson("\"inputs\" must be a JSON object");
+                            provided_inputs = v.object;
+                        }
+                    } else if (std.mem.eql(u8, key, "resume_from")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            const raw_cp = std.json.Stringify.valueAlloc(a, v, .{}) catch return failJson("out of memory");
+                            resume_results = Scheduler.parseCheckpoint(a, raw_cp, &diag) catch |err| switch (err) {
+                                error.InvalidCheckpoint => return failJson(diag),
+                                error.OutOfMemory => return failJson("out of memory"),
+                            };
+                        }
+                    } else if (std.mem.eql(u8, key, "cache")) {
+                        const v = parsed.object.get(key).?;
+                        switch (v) {
+                            .null => {},
+                            .bool => |b| {
+                                if (b) {
+                                    if (maybe_cache) |*mc| mc.deinit();
+                                    maybe_cache = Cache.init(wasm_gpa);
+                                }
+                            },
+                            .object, .array => {
+                                if (maybe_cache) |*mc| mc.deinit();
+                                maybe_cache = Cache.parseValue(wasm_gpa, a, v, &diag) catch |err| switch (err) {
+                                    error.InvalidCache => return failJson(diag),
+                                    error.OutOfMemory => return failJson("out of memory"),
+                                };
+                            },
+                            else => return failJson("\"cache\" must be a boolean, cache object, or entries array"),
+                        }
+                    } else {
+                        const msg = std.fmt.allocPrint(a, "unknown plan option \"{s}\"", .{key}) catch return failJson("out of memory");
+                        return failJson(msg);
+                    }
+                }
+            } else {
+                format = plan_export.parseFormat(raw) orelse
+                    return failJson("\"format\" must be \"text\" or \"json\"");
+            }
+        }
+    }
+
+    const wf = workflow.parse(a, yaml_ptr[0..yaml_len], &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const graph = validateWorkflowForWasm(a, wf, caps, local_types, &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const wf_inputs = workflow.resolveInputsJson(a, wf.inputs, provided_inputs, &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+
+    const plan = plan_export.build(a, wf, graph, .{
+        .workflow_inputs = wf_inputs,
+        .resume_from = resume_results,
+        .cache = if (maybe_cache) |*mc| mc else null,
+        .local_types = local_types,
+    }, &diag) catch |err| switch (err) {
+        error.InvalidCheckpoint => return failJson(diag),
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+    const rendered = plan_export.formatPlan(a, plan, format) catch return failJson("out of memory");
+
+    return okJson(a, .{
+        .ok = true,
+        .format = @tagName(format),
+        .plan = plan,
+        .output = rendered,
     });
 }
 
@@ -265,7 +602,12 @@ pub export fn dagobert_session_new(
     opts_len: usize,
 ) u32 {
     var session_arena: std.heap.ArenaAllocator = .init(wasm_gpa);
-    errdefer session_arena.deinit();
+    var maybe_cache: ?Cache = null;
+    var keep_resources = false;
+    defer if (!keep_resources) {
+        if (maybe_cache) |*mc| mc.deinit();
+        session_arena.deinit();
+    };
     const a = session_arena.allocator();
 
     var diag: []const u8 = "";
@@ -273,14 +615,14 @@ pub export fn dagobert_session_new(
     var worker_caps: ?[]const []const u8 = null;
     var local_types: []const []const u8 = default_local_types;
     var resume_results: []const Scheduler.Result = &.{};
+    var provided_inputs: std.json.ObjectMap = .empty;
+    var enable_trace = false;
 
     if (opts_ptr != null and opts_len > 0) {
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, opts_ptr.?[0..opts_len], .{}) catch {
-            session_arena.deinit();
             return failJson("options must be valid JSON");
         };
         if (parsed != .object) {
-            session_arena.deinit();
             return failJson("options must be a JSON object");
         }
         const obj = parsed.object;
@@ -288,7 +630,6 @@ pub export fn dagobert_session_new(
             if (std.mem.eql(u8, key, "concurrency")) {
                 const v = obj.get(key).?;
                 if (v != .integer or v.integer <= 0) {
-                    session_arena.deinit();
                     return failJson("\"concurrency\" must be a positive integer");
                 }
                 concurrency = @intCast(v.integer);
@@ -298,7 +639,6 @@ pub export fn dagobert_session_new(
                     worker_caps = parseStringList(a, v, "capabilities", &diag) catch {
                         const err_copy = wasm_gpa.dupe(u8, diag) catch "invalid capabilities";
                         defer if (err_copy.ptr != "invalid capabilities".ptr) wasm_gpa.free(err_copy);
-                        session_arena.deinit();
                         return failJson(err_copy);
                     };
                 }
@@ -307,30 +647,63 @@ pub export fn dagobert_session_new(
                 local_types = parseStringList(a, v, "local_types", &diag) catch {
                     const err_copy = wasm_gpa.dupe(u8, diag) catch "invalid local_types";
                     defer if (err_copy.ptr != "invalid local_types".ptr) wasm_gpa.free(err_copy);
-                    session_arena.deinit();
                     return failJson(err_copy);
                 };
             } else if (std.mem.eql(u8, key, "resume_from")) {
                 const v = obj.get(key).?;
                 if (v != .null) {
                     const raw_cp = std.json.Stringify.valueAlloc(a, v, .{}) catch {
-                        session_arena.deinit();
                         return failJson("out of memory");
                     };
                     resume_results = Scheduler.parseCheckpoint(a, raw_cp, &diag) catch {
                         const err_copy = wasm_gpa.dupe(u8, diag) catch "invalid checkpoint";
                         defer if (err_copy.ptr != "invalid checkpoint".ptr) wasm_gpa.free(err_copy);
-                        session_arena.deinit();
                         return failJson(err_copy);
                     };
                 }
+            } else if (std.mem.eql(u8, key, "inputs")) {
+                const v = obj.get(key).?;
+                if (v != .null) {
+                    if (v != .object) {
+                        return failJson("\"inputs\" must be a JSON object");
+                    }
+                    provided_inputs = v.object;
+                }
+            } else if (std.mem.eql(u8, key, "cache")) {
+                const v = obj.get(key).?;
+                switch (v) {
+                    .null => {},
+                    .bool => |b| {
+                        if (b) {
+                            if (maybe_cache) |*mc| mc.deinit();
+                            maybe_cache = Cache.init(wasm_gpa);
+                        }
+                    },
+                    .object, .array => {
+                        if (maybe_cache) |*mc| mc.deinit();
+                        maybe_cache = Cache.parseValue(wasm_gpa, a, v, &diag) catch |err| switch (err) {
+                            error.InvalidCache => {
+                                const err_copy = wasm_gpa.dupe(u8, diag) catch "invalid cache";
+                                defer if (err_copy.ptr != "invalid cache".ptr) wasm_gpa.free(err_copy);
+                                return failJson(err_copy);
+                            },
+                            error.OutOfMemory => return failJson("out of memory"),
+                        };
+                    },
+                    else => return failJson("\"cache\" must be a boolean, cache object, or entries array"),
+                }
+            } else if (std.mem.eql(u8, key, "trace")) {
+                const v = obj.get(key).?;
+                switch (v) {
+                    .null => {},
+                    .bool => |b| enable_trace = b,
+                    else => return failJson("\"trace\" must be a boolean"),
+                }
             } else {
                 const msg = std.fmt.allocPrint(wasm_gpa, "unknown session option \"{s}\"", .{key}) catch {
-                    session_arena.deinit();
                     return failJson("unknown session option");
                 };
                 defer wasm_gpa.free(msg);
-                session_arena.deinit();
                 return failJson(msg);
             }
         }
@@ -340,30 +713,30 @@ pub export fn dagobert_session_new(
         error.InvalidWorkflow => {
             const copy = wasm_gpa.dupe(u8, diag) catch "invalid workflow";
             defer if (copy.ptr != "invalid workflow".ptr) wasm_gpa.free(copy);
-            session_arena.deinit();
             return failJson(copy);
         },
-        error.OutOfMemory => {
-            session_arena.deinit();
-            return failJson("out of memory");
-        },
+        error.OutOfMemory => return failJson("out of memory"),
     };
 
     const graph = validateWorkflowForWasm(a, wf, worker_caps, local_types, &diag) catch |err| switch (err) {
         error.InvalidWorkflow => {
             const copy = wasm_gpa.dupe(u8, diag) catch "invalid workflow";
             defer if (copy.ptr != "invalid workflow".ptr) wasm_gpa.free(copy);
-            session_arena.deinit();
             return failJson(copy);
         },
-        error.OutOfMemory => {
-            session_arena.deinit();
-            return failJson("out of memory");
-        },
+        error.OutOfMemory => return failJson("out of memory"),
     };
 
-    var sched = Scheduler.init(a, wf, graph, concurrency) catch {
-        session_arena.deinit();
+    const workflow_inputs = workflow.resolveInputsJson(a, wf.inputs, provided_inputs, &diag) catch |err| switch (err) {
+        error.InvalidWorkflow => {
+            const copy = wasm_gpa.dupe(u8, diag) catch "invalid inputs";
+            defer if (copy.ptr != "invalid inputs".ptr) wasm_gpa.free(copy);
+            return failJson(copy);
+        },
+        error.OutOfMemory => return failJson("out of memory"),
+    };
+
+    var sched = Scheduler.initWithInputs(a, wf, graph, concurrency, workflow_inputs) catch {
         return failJson("out of memory");
     };
     if (resume_results.len > 0) {
@@ -371,32 +744,44 @@ pub export fn dagobert_session_new(
             error.InvalidCheckpoint => {
                 const copy = wasm_gpa.dupe(u8, diag) catch "invalid checkpoint";
                 defer if (copy.ptr != "invalid checkpoint".ptr) wasm_gpa.free(copy);
-                session_arena.deinit();
                 return failJson(copy);
             },
-            error.OutOfMemory => {
-                session_arena.deinit();
-                return failJson("out of memory");
-            },
+            error.OutOfMemory => return failJson("out of memory"),
         };
     }
 
-    const local_mask = a.alloc(bool, wf.nodes.len) catch {
-        session_arena.deinit();
-        return failJson("out of memory");
-    };
+    const local_mask = a.alloc(bool, wf.nodes.len) catch return failJson("out of memory");
     for (wf.nodes, local_mask) |n, *flag| {
         flag.* = isPortableBuiltin(n.type) and containsStr(local_types, n.type);
+    }
+
+    const active_cache_keys = a.alloc(?[]const u8, wf.nodes.len) catch return failJson("out of memory");
+    @memset(active_cache_keys, null);
+
+    const dispatch_start_us = a.alloc(u64, wf.nodes.len) catch return failJson("out of memory");
+    @memset(dispatch_start_us, 0);
+    const dispatch_attempt = a.alloc(u32, wf.nodes.len) catch return failJson("out of memory");
+    @memset(dispatch_attempt, 0);
+    const pending_backoffs = a.alloc(PendingBackoff, wf.nodes.len) catch return failJson("out of memory");
+    @memset(pending_backoffs, .{});
+
+    var maybe_trace: ?Trace = null;
+    if (enable_trace) {
+        var tr: Trace = .empty;
+        const wf_lane = std.fmt.allocPrint(a, "workflow: {s}", .{wf.name}) catch return failJson("out of memory");
+        tr.recordLaneName(a, 0, wf_lane) catch return failJson("out of memory");
+        for (wf.nodes, 0..) |node, idx| {
+            const lane = std.fmt.allocPrint(a, "{s} [{s}]", .{ node.id, node.type }) catch return failJson("out of memory");
+            tr.recordLaneName(a, @intCast(idx + 1), lane) catch return failJson("out of memory");
+        }
+        maybe_trace = tr;
     }
 
     const handle = next_session_id;
     next_session_id +%= 1;
     if (next_session_id == 0) next_session_id = 1;
 
-    const sess = wasm_gpa.create(Session) catch {
-        session_arena.deinit();
-        return failJson("out of memory");
-    };
+    const sess = wasm_gpa.create(Session) catch return failJson("out of memory");
     sess.* = .{
         .id = handle,
         .arena = session_arena,
@@ -404,12 +789,18 @@ pub export fn dagobert_session_new(
         .graph = graph,
         .scheduler = sched,
         .local_mask = local_mask,
+        .cache = maybe_cache,
+        .active_cache_keys = active_cache_keys,
+        .trace = maybe_trace,
+        .dispatch_start_us = dispatch_start_us,
+        .dispatch_attempt = dispatch_attempt,
+        .pending_backoffs = pending_backoffs,
     };
     sessions.put(wasm_gpa, handle, sess) catch {
-        sess.arena.deinit();
         wasm_gpa.destroy(sess);
         return failJson("out of memory");
     };
+    keep_resources = true;
 
     _ = okJson(sess.arena.allocator(), .{
         .ok = true,
@@ -431,30 +822,120 @@ pub export fn dagobert_session_step(handle: u32) u32 {
     const sa = scratch.allocator();
 
     var local_completed: std.ArrayList(Scheduler.Result) = .empty;
+    var cached_completed: std.ArrayList(Scheduler.Result) = .empty;
+    var scheduled_retries: std.ArrayList(Scheduler.RetrySchedule) = .empty;
+    var skipped_nodes: std.ArrayList(Scheduler.SkipEvent) = .empty;
     var dispatch_raw: std.ArrayList(std.json.Value) = .empty;
 
     while (sess.scheduler.next(a) catch return failJson("out of memory")) |job| {
+        var computed_cache_key: ?[]const u8 = null;
+        if (job.node.cache) {
+            if (sess.cache) |*cache_store| {
+                const key = Cache.computeKey(a, job.node.type, job.node.with, job.inputs, job.workflow_inputs) catch return failJson("out of memory");
+                if (cache_store.get(key)) |hit| {
+                    const hit_us = sess.clock_us;
+                    sess.clock_us += 1;
+                    const res = sess.scheduler.completeCached(a, job.index, hit.output, hit.usage.model) catch return failJson("out of memory");
+                    if (sess.trace) |*tr| {
+                        tr.recordCacheHit(a, job.index, job.node.id, job.node.type, hit_us, hit.usage.model) catch return failJson("out of memory");
+                    }
+                    cached_completed.append(sa, res) catch return failJson("out of memory");
+                    continue;
+                }
+                computed_cache_key = key;
+            }
+        }
+
         if (sess.local_mask[job.index]) {
+            const start_us = sess.clock_us;
+            const dur_us: u64 = 5;
+            sess.clock_us += dur_us;
             const outcome = evalPortable(a, job.node.type, .{
                 .node_id = job.node.id,
                 .with = job.node.with,
                 .inputs = job.inputs,
+                .workflow_inputs = job.workflow_inputs,
             }) catch return failJson("out of memory");
-            const res = sess.scheduler.complete(a, job.index, outcome) catch return failJson("out of memory");
-            local_completed.append(sa, res) catch return failJson("out of memory");
+            switch (sess.scheduler.completeOutcome(a, job.index, outcome) catch return failJson("out of memory")) {
+                .finished => |res| {
+                    if (sess.trace) |*tr| {
+                        const status_str = if (res.status == .succeeded) "succeeded" else "failed";
+                        const reason_opt = if (res.status == .succeeded) null else res.@"error";
+                        tr.recordNodeAttempt(
+                            a,
+                            job.index,
+                            job.node.id,
+                            job.node.type,
+                            job.attempt,
+                            start_us,
+                            dur_us,
+                            status_str,
+                            reason_opt,
+                            res.usage,
+                        ) catch return failJson("out of memory");
+                    }
+                    if (res.status == .succeeded) {
+                        if (computed_cache_key) |key| {
+                            sess.cache.?.put(.{
+                                .key = key,
+                                .node_type = job.node.type,
+                                .output = res.output,
+                                .usage = res.usage,
+                            }) catch return failJson("out of memory");
+                        }
+                    }
+                    local_completed.append(sa, res) catch return failJson("out of memory");
+                },
+                .retry => |r| {
+                    if (sess.trace) |*tr| {
+                        tr.recordNodeAttempt(
+                            a,
+                            job.index,
+                            job.node.id,
+                            job.node.type,
+                            job.attempt,
+                            start_us,
+                            dur_us,
+                            "retrying",
+                            r.reason,
+                            outcome.usage,
+                        ) catch return failJson("out of memory");
+                        sess.pending_backoffs[r.index] = .{
+                            .active = true,
+                            .attempt = job.attempt,
+                            .delay_ms = r.delay_ms,
+                            .start_us = sess.clock_us,
+                            .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
+                        };
+                    }
+                    scheduled_retries.append(sa, r) catch return failJson("out of memory");
+                },
+            }
             continue;
         }
 
+        sess.active_cache_keys[job.index] = computed_cache_key;
+        sess.dispatch_start_us[job.index] = sess.clock_us;
+        sess.dispatch_attempt[job.index] = job.attempt;
         const req_id = std.fmt.allocPrint(sa, "{d}-{d}", .{ sess.id, job.index }) catch return failJson("out of memory");
         const encoded = protocol.encodeClient(sa, .{ .submit = .{
             .id = req_id,
             .node_id = job.node.id,
             .node_type = job.node.type,
+            .timeout_ms = job.node.timeout_ms,
             .with = job.node.with,
             .inputs = job.inputs,
+            .workflow_inputs = job.workflow_inputs,
         } }) catch return failJson("out of memory");
         const as_val = std.json.parseFromSliceLeaky(std.json.Value, sa, encoded, .{}) catch return failJson("out of memory");
         dispatch_raw.append(sa, as_val) catch return failJson("out of memory");
+    }
+
+    while (sess.scheduler.takeSkipped()) |sk| {
+        if (sess.trace) |*tr| {
+            tr.recordSkip(a, sk.index, sk.node, sess.wf.nodes[sk.index].type, sess.clock_us, sk.reason) catch return failJson("out of memory");
+        }
+        skipped_nodes.append(sa, sk) catch return failJson("out of memory");
     }
 
     return okJson(sa, .{
@@ -462,6 +943,9 @@ pub export fn dagobert_session_step(handle: u32) u32 {
         .done = sess.scheduler.isDone(),
         .running = sess.scheduler.running,
         .local_completed = local_completed.items,
+        .cached_completed = cached_completed.items,
+        .scheduled_retries = scheduled_retries.items,
+        .skipped_nodes = skipped_nodes.items,
         .dispatch = dispatch_raw.items,
     });
 }
@@ -481,19 +965,144 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
     const index = resolveRequestIndex(sess, payload.id) orelse return failJson("unknown or completed request id");
     if (!sess.scheduler.in_flight[index]) return failJson("node is not currently in flight");
 
-    const completed = sess.scheduler.complete(a, index, .{
+    const start_us = sess.dispatch_start_us[index];
+    const attempt: u32 = if (sess.dispatch_attempt[index] > 0) sess.dispatch_attempt[index] else 1;
+    const dur_us: u64 = if (payload.duration_ms > 0) payload.duration_ms * 1000 else 1000;
+    const end_us = start_us + dur_us;
+    if (end_us > sess.clock_us) sess.clock_us = end_us;
+
+    const completion = sess.scheduler.completeOutcome(a, index, .{
         .output = payload.output,
         .failure = payload.failure,
         .usage = payload.usage,
     }) catch return failJson("out of memory");
 
+    switch (completion) {
+        .finished => |completed| {
+            if (sess.trace) |*tr| {
+                const status_str = if (completed.status == .succeeded)
+                    "succeeded"
+                else if (sess.scheduler.canceled)
+                    "canceled"
+                else
+                    "failed";
+                const reason_opt = if (completed.status == .succeeded) null else completed.@"error";
+                tr.recordNodeAttempt(
+                    a,
+                    index,
+                    sess.wf.nodes[index].id,
+                    sess.wf.nodes[index].type,
+                    attempt,
+                    start_us,
+                    dur_us,
+                    status_str,
+                    reason_opt,
+                    completed.usage,
+                ) catch return failJson("out of memory");
+            }
+            if (completed.status == .succeeded and sess.wf.nodes[index].cache) {
+                if (sess.cache) |*cache_store| {
+                    if (sess.active_cache_keys[index]) |key| {
+                        cache_store.put(.{
+                            .key = key,
+                            .node_type = sess.wf.nodes[index].type,
+                            .output = completed.output,
+                            .usage = completed.usage,
+                        }) catch return failJson("out of memory");
+                    }
+                }
+            }
+        },
+        .retry => |r| {
+            if (sess.trace) |*tr| {
+                tr.recordNodeAttempt(
+                    a,
+                    index,
+                    sess.wf.nodes[index].id,
+                    sess.wf.nodes[index].type,
+                    attempt,
+                    start_us,
+                    dur_us,
+                    "retrying",
+                    r.reason,
+                    payload.usage,
+                ) catch return failJson("out of memory");
+                sess.pending_backoffs[r.index] = .{
+                    .active = true,
+                    .attempt = attempt,
+                    .delay_ms = r.delay_ms,
+                    .start_us = sess.clock_us,
+                    .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
+                };
+            }
+        },
+    }
+
+    var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var skipped_nodes: std.ArrayList(Scheduler.SkipEvent) = .empty;
+    while (sess.scheduler.takeSkipped()) |sk| {
+        if (sess.trace) |*tr| {
+            tr.recordSkip(a, sk.index, sk.node, sess.wf.nodes[sk.index].type, sess.clock_us, sk.reason) catch return failJson("out of memory");
+        }
+        skipped_nodes.append(sa, sk) catch return failJson("out of memory");
+    }
+    return switch (completion) {
+        .finished => |completed| okJson(sa, .{
+            .ok = true,
+            .result = completed,
+            .skipped_nodes = skipped_nodes.items,
+            .done = sess.scheduler.isDone(),
+            .running = sess.scheduler.running,
+        }),
+        .retry => |r| okJson(sa, .{
+            .ok = true,
+            .retry = r,
+            .skipped_nodes = skipped_nodes.items,
+            .done = sess.scheduler.isDone(),
+            .running = sess.scheduler.running,
+        }),
+    };
+}
+
+/// Releases a retry-waiting node back onto the ready queue after its backoff
+/// timer fires in the browser host.
+pub export fn dagobert_session_wake_retry(handle: u32, index: u32) u32 {
+    const sess = sessions.get(handle) orelse return failJson("unknown session handle");
+    const a = sess.arena.allocator();
+    const released = sess.scheduler.releaseRetry(a, index) catch {
+        return failJson("out of memory");
+    };
+    if (released) {
+        if (sess.trace) |*tr| {
+            const idx: usize = index;
+            if (idx < sess.pending_backoffs.len and sess.pending_backoffs[idx].active) {
+                const pb = sess.pending_backoffs[idx];
+                sess.pending_backoffs[idx].active = false;
+                const backoff_dur_us: u64 = if (pb.delay_ms > 0) pb.delay_ms * 1000 else 1;
+                const end_us = pb.start_us + backoff_dur_us;
+                if (end_us > sess.clock_us) sess.clock_us = end_us;
+                tr.recordRetryBackoff(
+                    a,
+                    idx,
+                    sess.wf.nodes[idx].id,
+                    sess.wf.nodes[idx].type,
+                    pb.attempt,
+                    pb.delay_ms,
+                    pb.start_us,
+                    backoff_dur_us,
+                    pb.reason,
+                ) catch return failJson("out of memory");
+            }
+        }
+    }
     var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
     defer scratch.deinit();
     return okJson(scratch.allocator(), .{
         .ok = true,
-        .result = completed,
+        .released = released,
         .done = sess.scheduler.isDone(),
-        .running = sess.scheduler.running,
     });
 }
 
@@ -501,6 +1110,7 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
 /// of active request IDs so the browser host can transmit `cancel` frames.
 pub export fn dagobert_session_cancel(handle: u32) u32 {
     const sess = sessions.get(handle) orelse return failJson("unknown session handle");
+    const a = sess.arena.allocator();
 
     var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
     defer scratch.deinit();
@@ -510,6 +1120,24 @@ pub export fn dagobert_session_cancel(handle: u32) u32 {
     const cancel_ids = sa.alloc([]const u8, active.len) catch return failJson("out of memory");
     for (active, cancel_ids) |idx, *id| {
         id.* = std.fmt.allocPrint(sa, "{d}-{d}", .{ sess.id, idx }) catch return failJson("out of memory");
+        if (sess.trace) |*tr| {
+            const start_us = sess.dispatch_start_us[idx];
+            const dur_us = @max(1, sess.clock_us -| start_us);
+            if (start_us + dur_us > sess.clock_us) sess.clock_us = start_us + dur_us;
+            const attempt: u32 = if (sess.dispatch_attempt[idx] > 0) sess.dispatch_attempt[idx] else 1;
+            tr.recordNodeAttempt(
+                a,
+                idx,
+                sess.wf.nodes[idx].id,
+                sess.wf.nodes[idx].type,
+                attempt,
+                start_us,
+                dur_us,
+                "canceled",
+                "canceled",
+                .{},
+            ) catch return failJson("out of memory");
+        }
     }
     sess.scheduler.abortInFlight();
 
@@ -534,6 +1162,82 @@ pub export fn dagobert_session_checkpoint(handle: u32) u32 {
     });
 }
 
+/// Returns the current content-addressed memoization cache snapshot for `handle`.
+pub export fn dagobert_session_cache(handle: u32) u32 {
+    const sess = sessions.get(handle) orelse return failJson("unknown session handle");
+    var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
+    const entries: []const Cache.Entry = if (sess.cache) |*cache_store|
+        cache_store.entriesSorted(sa) catch return failJson("out of memory")
+    else
+        &.{};
+    return okJson(sa, .{
+        .ok = true,
+        .version = Cache.current_version,
+        .entries = entries,
+    });
+}
+
+fn finalizeSessionTrace(sess: *Session, report: Scheduler.Report) Allocator.Error!void {
+    if (sess.trace_finalized) return;
+    if (sess.trace) |*tr| {
+        const a = sess.arena.allocator();
+        const end_us = @max(1, sess.clock_us);
+        for (sess.pending_backoffs, 0..) |*pb, idx| {
+            if (pb.active) {
+                pb.active = false;
+                try tr.recordRetryBackoff(
+                    a,
+                    idx,
+                    sess.wf.nodes[idx].id,
+                    sess.wf.nodes[idx].type,
+                    pb.attempt,
+                    pb.delay_ms,
+                    pb.start_us,
+                    end_us -| pb.start_us,
+                    pb.reason,
+                );
+            }
+        }
+        for (sess.graph.order) |idx| {
+            const st = if (sess.scheduler.results[idx]) |r| r.status else .skipped;
+            if (st == .skipped and sess.scheduler.skip_kind[idx] != .condition) {
+                const reason = if (sess.scheduler.skip_kind[idx] == .dependency)
+                    "upstream dependency failed"
+                else
+                    "canceled";
+                try tr.recordSkip(a, idx, sess.wf.nodes[idx].id, sess.wf.nodes[idx].type, end_us, reason);
+            }
+        }
+        try tr.recordWorkflowSpan(a, sess.wf.name, end_us, report);
+        sess.trace_finalized = true;
+    }
+}
+
+/// Returns the sanitized Chrome Trace Event (`chrome://tracing` / Perfetto)
+/// timeline document for `handle` when created with `trace: true`.
+pub export fn dagobert_session_trace(handle: u32) u32 {
+    const sess = sessions.get(handle) orelse return failJson("unknown session handle");
+    if (sess.trace == null) return failJson("trace collection is not enabled on this session");
+
+    if (!sess.trace_finalized and sess.scheduler.running == 0) {
+        const report = sess.scheduler.finish(sess.arena.allocator()) catch return failJson("out of memory");
+        finalizeSessionTrace(sess, report) catch return failJson("out of memory");
+    }
+
+    var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
+    return okJson(sa, .{
+        .ok = true,
+        .displayTimeUnit = "ms",
+        .traceEvents = sess.trace.?.events.items,
+    });
+}
+
 /// Finalizes and returns the complete topological workflow report.
 pub export fn dagobert_session_report(handle: u32) u32 {
     const sess = sessions.get(handle) orelse return failJson("unknown session handle");
@@ -544,20 +1248,29 @@ pub export fn dagobert_session_report(handle: u32) u32 {
     const sa = scratch.allocator();
 
     const report = sess.scheduler.finish(sess.arena.allocator()) catch return failJson("out of memory");
+    finalizeSessionTrace(sess, report) catch return failJson("out of memory");
+    var outputs_obj: std.json.ObjectMap = .empty;
+    for (report.outputs) |entry| {
+        outputs_obj.put(sa, entry.name, .{ .string = entry.value }) catch return failJson("out of memory");
+    }
     return okJson(sa, .{
         .ok = true,
         .succeeded = report.succeeded(),
         .failed = report.failed,
         .skipped = report.skipped,
+        .condition_skipped = report.condition_skipped,
+        .cached = report.cached,
         .canceled = report.canceled,
         .total_input_tokens = report.total_input_tokens,
         .total_output_tokens = report.total_output_tokens,
+        .outputs = std.json.Value{ .object = outputs_obj },
         .results = report.results,
     });
 }
 
 pub export fn dagobert_session_free(handle: u32) void {
     if (sessions.fetchRemove(handle)) |kv| {
+        if (kv.value.cache) |*c| c.deinit();
         kv.value.arena.deinit();
         wasm_gpa.destroy(kv.value);
     }
@@ -657,4 +1370,592 @@ test "validates workflows, executes local portable nodes in-WASM, and dispatches
     try testing.expect(rep.object.get("succeeded").?.bool);
     try testing.expectEqual(9, rep.object.get("total_input_tokens").?.integer);
     try testing.expectEqual(4, rep.object.get("total_output_tokens").?.integer);
+}
+
+test "propagates timeout_ms to worker submit frames and drives retry wakeups via WASM ABI" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-retry-timeout
+        \\nodes:
+        \\  - id: ask
+        \\    type: llm
+        \\    timeout_ms: 1500
+        \\    retry:
+        \\      max_attempts: 2
+        \\      backoff_ms: 40
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: hello
+    ;
+
+    const opts = "{\"capabilities\":[\"llm\"]}";
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const sub1 = step1.object.get("dispatch").?.array.items[0].object;
+    try testing.expectEqual(1500, sub1.get("timeout_ms").?.integer);
+    const req_id = sub1.get("id").?.string;
+
+    // First attempt fails -> returns `retry` metadata instead of finalizing!
+    const fail_res = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_id,
+        .failure = "rate limit",
+        .usage = .{ .model = "gpt-4o-mini", .input_tokens = 4, .output_tokens = 0 },
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(handle, fail_res.ptr, fail_res.len));
+    const comp1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(!comp1.object.get("done").?.bool);
+    const retry_obj = comp1.object.get("retry").?.object;
+    try testing.expectEqual(2, retry_obj.get("attempt").?.integer);
+    try testing.expectEqual(40, retry_obj.get("delay_ms").?.integer);
+    const retry_idx: u32 = @intCast(retry_obj.get("index").?.integer);
+
+    // Wake retry after backoff expires and dispatch attempt 2.
+    try testing.expectEqual(@as(u32, 1), dagobert_session_wake_retry(handle, retry_idx));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(1, step2.object.get("dispatch").?.array.items.len);
+
+    const ok_res = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_id,
+        .output = "recovered",
+        .usage = .{ .model = "gpt-4o-mini", .input_tokens = 4, .output_tokens = 3 },
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(handle, ok_res.ptr, ok_res.len));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqual(8, rep.object.get("total_input_tokens").?.integer);
+    try testing.expectEqual(3, rep.object.get("total_output_tokens").?.integer);
+    try testing.expectEqual(2, rep.object.get("results").?.array.items[0].object.get("attempts").?.integer);
+}
+
+test "evaluates typed workflow inputs, when predicates, and join:any inside WASM" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-conditional
+        \\inputs:
+        \\  tier:
+        \\    type: string
+        \\  count:
+        \\    type: integer
+        \\    default: 3
+        \\nodes:
+        \\  - id: fast
+        \\    type: template
+        \\    when:
+        \\      input: tier
+        \\      equals: fast
+        \\    with:
+        \\      template: "fast({{inputs.count}})"
+        \\  - id: deep
+        \\    type: llm
+        \\    when:
+        \\      input: tier
+        \\      equals: deep
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "deep({{inputs.count}})"
+        \\  - id: finish
+        \\    type: template
+        \\    depends_on: [fast, deep]
+        \\    join: any
+        \\    with:
+        \\      strict: false
+        \\      template: "done:{{fast}}{{deep}}"
+    ;
+
+    const val_opts = "{\"capabilities\":[\"llm\"],\"inputs\":{\"tier\":\"fast\"}}";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, val_opts.ptr, val_opts.len));
+    const val_json = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(2, val_json.object.get("inputs").?.array.items.len);
+    try testing.expectEqualStrings("any", val_json.object.get("nodes").?.array.items[2].object.get("join").?.string);
+    try testing.expect(val_json.object.get("nodes").?.array.items[0].object.get("has_when").?.bool);
+
+    // Type mismatch in dagobert_validate options fails upfront.
+    const bad_opts = "{\"capabilities\":[\"llm\"],\"inputs\":{\"tier\":123}}";
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(wf_yaml.ptr, wf_yaml.len, bad_opts.ptr, bad_opts.len));
+
+    // When tier="fast", `deep` (worker llm node) is condition-skipped and everything completes zero-hop!
+    const sess_opts = "{\"capabilities\":[\"llm\"],\"inputs\":{\"tier\":\"fast\",\"count\":7}}";
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, sess_opts.ptr, sess_opts.len);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step.object.get("done").?.bool);
+    try testing.expectEqual(0, step.object.get("dispatch").?.array.items.len);
+    try testing.expectEqual(1, step.object.get("skipped_nodes").?.array.items.len);
+    try testing.expectEqualStrings("deep", step.object.get("skipped_nodes").?.array.items[0].object.get("node").?.string);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqual(1, rep.object.get("skipped").?.integer);
+    try testing.expectEqual(1, rep.object.get("condition_skipped").?.integer);
+    try testing.expectEqualStrings("done:fast(7)", rep.object.get("results").?.array.items[2].object.get("output").?.string);
+}
+
+test "executes when + join:any + coalesce zero-hop inside WASM" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-coalesce-router
+        \\inputs:
+        \\  tier: { type: string }
+        \\nodes:
+        \\  - id: primary
+        \\    type: template
+        \\    when: { input: tier, equals: primary }
+        \\    with: { template: "primary-hit" }
+        \\  - id: secondary
+        \\    type: template
+        \\    when: { input: tier, equals: secondary }
+        \\    with: { template: "secondary-hit" }
+        \\  - id: joiner
+        \\    type: coalesce
+        \\    depends_on: [primary, secondary]
+        \\    join: any
+        \\    with:
+        \\      prefer: [primary, secondary]
+        \\      default: "fallback-hit"
+    ;
+
+    const opts = "{\"inputs\":{\"tier\":\"secondary\"}}";
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step.object.get("done").?.bool);
+    try testing.expectEqual(0, step.object.get("dispatch").?.array.items.len);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqualStrings("secondary-hit", rep.object.get("results").?.array.items[2].object.get("output").?.string);
+}
+
+test "exports Mermaid, DOT, and JSON DAG graphs via dagobert_graph and rejects invalid formats" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-graph-export
+        \\inputs:
+        \\  mode: { type: string, default: fast }
+        \\nodes:
+        \\  - id: ask
+        \\    type: llm
+        \\    timeout_ms: 4000
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "Mode {{inputs.mode}}"
+        \\  - id: fast_out
+        \\    type: template
+        \\    depends_on: [ask]
+        \\    when: { input: mode, equals: fast }
+        \\    with:
+        \\      template: "{{ask}}"
+        \\  - id: merge
+        \\    type: coalesce
+        \\    depends_on: [fast_out]
+        \\    join: any
+        \\    with:
+        \\      default: "none"
+    ;
+
+    // Default format (mermaid)
+    try testing.expectEqual(@as(u32, 1), dagobert_graph(wf_yaml.ptr, wf_yaml.len, null, 0));
+    const mmd_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("mermaid", mmd_res.object.get("format").?.string);
+    try testing.expect(std.mem.startsWith(u8, mmd_res.object.get("output").?.string, "flowchart TD\n"));
+
+    // Raw format string ("dot")
+    const dot_fmt = "dot";
+    try testing.expectEqual(@as(u32, 1), dagobert_graph(wf_yaml.ptr, wf_yaml.len, dot_fmt.ptr, dot_fmt.len));
+    const dot_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("dot", dot_res.object.get("format").?.string);
+    try testing.expect(std.mem.startsWith(u8, dot_res.object.get("output").?.string, "digraph \"wasm-graph-export\""));
+
+    // JSON options object with capabilities check
+    const json_opts = "{\"format\":\"json\",\"capabilities\":[\"llm\"]}";
+    try testing.expectEqual(@as(u32, 1), dagobert_graph(wf_yaml.ptr, wf_yaml.len, json_opts.ptr, json_opts.len));
+    const json_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("json", json_res.object.get("format").?.string);
+    const inner = try std.json.parseFromSliceLeaky(std.json.Value, a, json_res.object.get("output").?.string, .{});
+    try testing.expectEqual(@as(usize, 3), inner.object.get("nodes").?.array.items.len);
+
+    // Rejects unknown format or missing capabilities
+    const bad_fmt = "svg";
+    try testing.expectEqual(@as(u32, 0), dagobert_graph(wf_yaml.ptr, wf_yaml.len, bad_fmt.ptr, bad_fmt.len));
+
+    const missing_caps = "{\"format\":\"mermaid\",\"capabilities\":[\"http\"]}";
+    try testing.expectEqual(@as(u32, 0), dagobert_graph(wf_yaml.ptr, wf_yaml.len, missing_caps.ptr, missing_caps.len));
+}
+
+test "resolves declared workflow outputs and zero-dispatch cache:true hits across WASM sessions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-cached-outputs
+        \\inputs:
+        \\  topic: { type: string, default: zig }
+        \\nodes:
+        \\  - id: ask
+        \\    type: llm
+        \\    cache: true
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "Explain {{inputs.topic}}"
+        \\  - id: format
+        \\    type: template
+        \\    depends_on: [ask]
+        \\    cache: true
+        \\    with:
+        \\      template: " Summary={{ask}}"
+        \\      trim: true
+        \\outputs:
+        \\  answer:
+        \\    node: ask
+        \\    pointer: /answer
+        \\  formatted: format
+    ;
+
+    const val_caps = "[\"llm\"]";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, val_caps.ptr, val_caps.len));
+    const val_json = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(@as(usize, 2), val_json.object.get("outputs").?.array.items.len);
+    try testing.expect(val_json.object.get("nodes").?.array.items[0].object.get("cache").?.bool);
+
+    // Run 1: empty cache (`cache: true`) -> dispatches worker `ask`, runs `format`, populates cache.
+    const opts1 = "{\"capabilities\":[\"llm\"],\"cache\":true}";
+    const h1 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts1.ptr, opts1.len);
+    try testing.expect(h1 != 0);
+    defer dagobert_session_free(h1);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h1));
+    const step1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const dispatch1 = step1.object.get("dispatch").?.array.items;
+    try testing.expectEqual(@as(usize, 1), dispatch1.len);
+    const req_id = dispatch1[0].object.get("id").?.string;
+
+    const worker_res = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_id,
+        .output = "{\"answer\":\"Zig is deterministic\"}",
+        .usage = .{ .model = "gpt-4o-mini", .input_tokens = 14, .output_tokens = 6 },
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(h1, worker_res.ptr, worker_res.len));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h1));
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h1));
+    const rep1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep1.object.get("succeeded").?.bool);
+    try testing.expectEqual(@as(i64, 0), rep1.object.get("cached").?.integer);
+    try testing.expectEqual(@as(i64, 14), rep1.object.get("total_input_tokens").?.integer);
+    try testing.expectEqualStrings("Zig is deterministic", rep1.object.get("outputs").?.object.get("answer").?.string);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_cache(h1));
+    const cache_snap = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const entries = cache_snap.object.get("entries").?.array.items;
+    try testing.expectEqual(@as(usize, 2), entries.len);
+
+    // Run 2: pass saved cache -> BOTH worker node `ask` and local node `format` hit zero-hop in one step!
+    const cache_json = try std.json.Stringify.valueAlloc(a, .{
+        .version = Cache.current_version,
+        .entries = entries,
+    }, .{});
+    const opts2 = try std.fmt.allocPrint(a, "{{\"capabilities\":[\"llm\"],\"cache\":{s}}}", .{cache_json});
+    const h2 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts2.ptr, opts2.len);
+    try testing.expect(h2 != 0);
+    defer dagobert_session_free(h2);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h2));
+    const step2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step2.object.get("done").?.bool);
+    try testing.expectEqual(@as(usize, 0), step2.object.get("dispatch").?.array.items.len);
+    try testing.expectEqual(@as(usize, 2), step2.object.get("cached_completed").?.array.items.len);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h2));
+    const rep2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep2.object.get("succeeded").?.bool);
+    try testing.expectEqual(@as(i64, 2), rep2.object.get("cached").?.integer);
+    try testing.expectEqual(@as(i64, 0), rep2.object.get("total_input_tokens").?.integer);
+    try testing.expectEqualStrings("Zig is deterministic", rep2.object.get("outputs").?.object.get("answer").?.string);
+}
+
+test "executes rank and switch nodes zero-hop inside WASM with zero workers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-zero-hop-rank-switch
+        \\inputs:
+        \\  query: { type: string, default: "webassembly browser" }
+        \\  audience: { type: string, default: engineer }
+        \\nodes:
+        \\  - id: style
+        \\    type: switch
+        \\    with:
+        \\      on: "{{inputs.audience}}"
+        \\      cases:
+        \\        engineer: "TECH"
+        \\        exec: "EXEC"
+        \\      default: "GEN"
+        \\  - id: retrieve
+        \\    type: rank
+        \\    with:
+        \\      metric: bm25
+        \\      query: "{{inputs.query}}"
+        \\      candidates:
+        \\        - { id: d1, text: "SQLite local storage" }
+        \\        - { id: d2, text: "WebAssembly browser zero-hop DAG execution" }
+        \\      top_k: 1
+        \\      output_format: top
+        \\  - id: compose
+        \\    type: template
+        \\    depends_on: [style, retrieve]
+        \\    with:
+        \\      template: "[{{style}}] {{retrieve}}"
+        \\outputs:
+        \\  top_id:
+        \\    node: retrieve
+        \\    pointer: /id
+        \\  banner: compose
+    ;
+
+    // Validate with empty worker capabilities (`[]`) proving `rank` & `switch` are 100% local!
+    const empty_caps = "[]";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, empty_caps.ptr, empty_caps.len));
+
+    const opts = "{\"capabilities\":[]}";
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const step = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step.object.get("done").?.bool);
+    try testing.expectEqual(@as(usize, 0), step.object.get("dispatch").?.array.items.len);
+    try testing.expectEqual(@as(usize, 3), step.object.get("local_completed").?.array.items.len);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqualStrings("d2", rep.object.get("outputs").?.object.get("top_id").?.string);
+    try testing.expect(std.mem.startsWith(u8, rep.object.get("outputs").?.object.get("banner").?.string, "[TECH] "));
+}
+
+test "computes dry-run topological wave plans via dagobert_plan with cache, resume, and condition prediction" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-wave-plan
+        \\inputs:
+        \\  mode: { type: string, default: fast }
+        \\nodes:
+        \\  - id: seed_me
+        \\    type: template
+        \\    with:
+        \\      template: "seeded-val"
+        \\  - id: cached_ask
+        \\    type: llm
+        \\    cache: true
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "Mode {{inputs.mode}}"
+        \\  - id: skipped_deep
+        \\    type: llm
+        \\    when:
+        \\      input: mode
+        \\      equals: deep
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "deep"
+        \\  - id: joiner
+        \\    type: template
+        \\    depends_on: [seed_me, cached_ask, skipped_deep]
+        \\    join: any
+        \\    with:
+        \\      strict: false
+        \\      template: "{{seed_me}}|{{cached_ask}}"
+        \\outputs:
+        \\  final: joiner
+    ;
+
+    // Precompute cache entry for `cached_ask` with default input `mode=fast`.
+    var with_map: std.json.ObjectMap = .empty;
+    try with_map.put(a, "model", .{ .string = "gpt-4o-mini" });
+    try with_map.put(a, "prompt", .{ .string = "Mode {{inputs.mode}}" });
+    const wf_inputs = [_]Executor.Input{.{ .node = "mode", .output = "fast" }};
+    const key = try Cache.computeKey(a, "llm", with_map, &.{}, &wf_inputs);
+
+    const plan_opts = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"json\",\"capabilities\":[\"llm\"],\"resume_from\":[{{\"node\":\"seed_me\",\"status\":\"succeeded\",\"output\":\"seeded-val\"}}],\"cache\":{{\"version\":1,\"entries\":[{{\"key\":\"{s}\",\"node_type\":\"llm\",\"output\":\"cached-ans\"}}]}}}}",
+        .{key},
+    );
+    try testing.expectEqual(@as(u32, 1), dagobert_plan(wf_yaml.ptr, wf_yaml.len, plan_opts.ptr, plan_opts.len));
+    const res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("json", res.object.get("format").?.string);
+    const plan_obj = res.object.get("plan").?.object;
+    const summary = plan_obj.get("summary").?.object;
+    try testing.expectEqual(@as(i64, 4), summary.get("total_nodes").?.integer);
+    try testing.expectEqual(@as(i64, 2), summary.get("total_waves").?.integer);
+    try testing.expectEqual(@as(i64, 3), summary.get("max_parallelism").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("seeded").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("cached").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("skip_condition").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("run").?.integer);
+
+    // Text format option
+    const text_opts = "{\"format\":\"text\",\"capabilities\":[\"llm\"]}";
+    try testing.expectEqual(@as(u32, 1), dagobert_plan(wf_yaml.ptr, wf_yaml.len, text_opts.ptr, text_opts.len));
+    const text_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("text", text_res.object.get("format").?.string);
+    try testing.expect(std.mem.indexOf(u8, text_res.object.get("output").?.string, "Wave 0") != null);
+
+    // Missing worker capability rejected
+    const bad_caps = "{\"capabilities\":[]}";
+    try testing.expectEqual(@as(u32, 0), dagobert_plan(wf_yaml.ptr, wf_yaml.len, bad_caps.ptr, bad_caps.len));
+}
+
+test "records sanitized Chrome Trace Event spans in WASM sessions via dagobert_session_trace" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-trace-dag
+        \\inputs:
+        \\  secret_token: { type: string, default: "TOP_SECRET_INPUT_999" }
+        \\nodes:
+        \\  - id: prep
+        \\    type: template
+        \\    cache: true
+        \\    with:
+        \\      template: "Prompt with {{inputs.secret_token}}"
+        \\  - id: skip_branch
+        \\    type: template
+        \\    when:
+        \\      input: secret_token
+        \\      equals: never
+        \\    with:
+        \\      template: "unused"
+        \\  - id: ask
+        \\    type: llm
+        \\    depends_on: [prep]
+        \\    retry:
+        \\      max_attempts: 2
+        \\      backoff_ms: 25
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "{{prep}}"
+    ;
+
+    // Session without trace: true rejects dagobert_session_trace
+    const no_trace_opts = "{\"capabilities\":[\"llm\"]}";
+    const h0 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, no_trace_opts.ptr, no_trace_opts.len);
+    try testing.expect(h0 != 0);
+    defer dagobert_session_free(h0);
+    try testing.expectEqual(@as(u32, 0), dagobert_session_trace(h0));
+
+    // Run 1 with trace: true & cache: true, exercising local node, condition skip, retry + backoff, and worker duration_ms
+    const opts1 = "{\"capabilities\":[\"llm\"],\"cache\":true,\"trace\":true}";
+    const h1 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts1.ptr, opts1.len);
+    try testing.expect(h1 != 0);
+    defer dagobert_session_free(h1);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h1));
+    const step1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const req_id = step1.object.get("dispatch").?.array.items[0].object.get("id").?.string;
+
+    // First worker attempt fails with duration_ms = 12
+    const fail_msg = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_id,
+        .failure = "transient 429",
+        .duration_ms = 12,
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(h1, fail_msg.ptr, fail_msg.len));
+    const comp1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const retry_idx: u32 = @intCast(comp1.object.get("retry").?.object.get("index").?.integer);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_wake_retry(h1, retry_idx));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h1));
+
+    // Second worker attempt succeeds with duration_ms = 18 and confidential output
+    const ok_msg = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_id,
+        .output = "CONFIDENTIAL_MODEL_OUTPUT_777",
+        .duration_ms = 18,
+        .usage = .{ .model = "gpt-4o-mini", .input_tokens = 11, .output_tokens = 5 },
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(h1, ok_msg.ptr, ok_msg.len));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h1));
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_trace(h1));
+    const raw_trace1 = try a.dupe(u8, lastOutputSlice());
+    // Must never leak input values, prompts, or node outputs!
+    try testing.expect(std.mem.indexOf(u8, raw_trace1, "TOP_SECRET_INPUT_999") == null);
+    try testing.expect(std.mem.indexOf(u8, raw_trace1, "CONFIDENTIAL_MODEL_OUTPUT_777") == null);
+
+    const tr1 = try std.json.parseFromSliceLeaky(std.json.Value, a, raw_trace1, .{});
+    try testing.expectEqualStrings("ms", tr1.object.get("displayTimeUnit").?.string);
+    const events1 = tr1.object.get("traceEvents").?.array.items;
+    var saw_retry = false;
+    var saw_skip = false;
+    var saw_worker_dur = false;
+    var saw_workflow = false;
+    for (events1) |ev| {
+        const cat = ev.object.get("cat").?.string;
+        if (std.mem.eql(u8, cat, "retry")) saw_retry = true;
+        if (std.mem.eql(u8, cat, "skip")) saw_skip = true;
+        if (std.mem.eql(u8, cat, "node") and std.mem.eql(u8, ev.object.get("name").?.string, "ask")) {
+            if (ev.object.get("dur").?.integer == 18_000) saw_worker_dur = true;
+        }
+        if (std.mem.eql(u8, cat, "workflow")) saw_workflow = true;
+    }
+    try testing.expect(saw_retry);
+    try testing.expect(saw_skip);
+    try testing.expect(saw_worker_dur);
+    try testing.expect(saw_workflow);
+
+    // Run 2 with warm cache verifies `cat: "cache"` span in WASM trace
+    try testing.expectEqual(@as(u32, 1), dagobert_session_cache(h1));
+    const snap = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const cache_json = try std.json.Stringify.valueAlloc(a, .{
+        .version = Cache.current_version,
+        .entries = snap.object.get("entries").?.array.items,
+    }, .{});
+    const opts2 = try std.fmt.allocPrint(a, "{{\"capabilities\":[\"llm\"],\"trace\":true,\"cache\":{s}}}", .{cache_json});
+    const h2 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts2.ptr, opts2.len);
+    try testing.expect(h2 != 0);
+    defer dagobert_session_free(h2);
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h2));
+    const s2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const req2 = s2.object.get("dispatch").?.array.items[0].object.get("id").?.string;
+    const ok2 = try protocol.encodeServer(a, .{ .result = .{ .id = req2, .output = "ok", .duration_ms = 5 } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(h2, ok2.ptr, ok2.len));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h2));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_trace(h2));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "\"cat\":\"cache\"") != null);
 }

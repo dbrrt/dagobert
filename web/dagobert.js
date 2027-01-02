@@ -94,12 +94,20 @@ export class Dagobert {
 
   /**
    * Validates a YAML workflow, DAG structure, and node configurations inside WASM
-   * without side effects. Optionally checks against a list of worker capabilities.
+   * without side effects. Optionally checks against worker capabilities and/or inputs.
    */
   validate(yaml, options = {}) {
-    const capsJson = options.capabilities ? JSON.stringify(options.capabilities) : "";
+    let optsJson = "";
+    if (Array.isArray(options)) {
+      optsJson = JSON.stringify(options);
+    } else if (options && (options.capabilities !== undefined || options.inputs !== undefined)) {
+      const wireOpts = {};
+      if (options.capabilities !== undefined) wireOpts.capabilities = options.capabilities;
+      if (options.inputs !== undefined) wireOpts.inputs = options.inputs;
+      optsJson = JSON.stringify(wireOpts);
+    }
     return this.#withEncoded(yaml, (y) =>
-      this.#withEncoded(capsJson, (c) => {
+      this.#withEncoded(optsJson, (c) => {
         const ok = this.#exports.dagobert_validate(y.ptr, y.len, c.ptr, c.len);
         const payload = this.#readOutputJson();
         if (!ok || !payload?.ok) {
@@ -107,6 +115,8 @@ export class Dagobert {
         }
         return {
           name: payload.name,
+          inputs: payload.inputs ?? [],
+          outputs: payload.outputs ?? [],
           nodes: payload.nodes,
           order: payload.order,
         };
@@ -115,8 +125,73 @@ export class Dagobert {
   }
 
   /**
-   * Executes a YAML workflow, running portable nodes (`template`, `json`, `guard`)
-   * synchronously inside WASM and dispatching external nodes through `WorkerPool`.
+   * Validates a YAML workflow and exports its static DAG graph in `"mermaid"` (default),
+   * `"dot"`, or `"json"` format without side effects.
+   */
+  graph(yaml, options = {}) {
+    if (typeof this.#exports.dagobert_graph !== "function") {
+      throw new DagobertError("dagobert.wasm is missing dagobert_graph");
+    }
+    let optsStr = "";
+    if (typeof options === "string") {
+      optsStr = options;
+    } else if (options && (options.format !== undefined || options.capabilities !== undefined)) {
+      const wireOpts = {};
+      if (options.format !== undefined) wireOpts.format = options.format;
+      if (options.capabilities !== undefined) wireOpts.capabilities = options.capabilities;
+      optsStr = JSON.stringify(wireOpts);
+    }
+    return this.#withEncoded(yaml, (y) =>
+      this.#withEncoded(optsStr, (o) => {
+        const ok = this.#exports.dagobert_graph(y.ptr, y.len, o.ptr, o.len);
+        const payload = this.#readOutputJson();
+        if (!ok || !payload?.ok) {
+          throw new DagobertError(payload?.error ?? "Workflow graph export failed");
+        }
+        return payload.output;
+      }),
+    );
+  }
+
+  /**
+   * Validates a YAML workflow and computes a zero-side-effect topological wave
+   * execution plan (`"json"` object by default, or `"text"` report when `format === "text"`),
+   * predicting `run`, `seeded`, `cached`, `skip_condition`, and `conditional` node actions.
+   */
+  plan(yaml, options = {}) {
+    if (typeof this.#exports.dagobert_plan !== "function") {
+      throw new DagobertError("dagobert.wasm is missing dagobert_plan");
+    }
+    let optsStr = "";
+    if (typeof options === "string") {
+      optsStr = options;
+    } else if (options && typeof options === "object") {
+      const wireOpts = {};
+      if (options.format !== undefined) wireOpts.format = options.format;
+      if (options.capabilities !== undefined) wireOpts.capabilities = options.capabilities;
+      if (options.localTypes !== undefined) wireOpts.local_types = options.localTypes;
+      if (options.inputs !== undefined) wireOpts.inputs = options.inputs;
+      if (options.resumeFrom !== undefined) wireOpts.resume_from = options.resumeFrom;
+      if (options.cache !== undefined && options.cache !== false) wireOpts.cache = options.cache;
+      if (Object.keys(wireOpts).length > 0) {
+        optsStr = JSON.stringify(wireOpts);
+      }
+    }
+    return this.#withEncoded(yaml, (y) =>
+      this.#withEncoded(optsStr, (o) => {
+        const ok = this.#exports.dagobert_plan(y.ptr, y.len, o.ptr, o.len);
+        const payload = this.#readOutputJson();
+        if (!ok || !payload?.ok) {
+          throw new DagobertError(payload?.error ?? "Workflow execution plan failed");
+        }
+        return payload.format === "text" ? payload.output : payload.plan;
+      }),
+    );
+  }
+
+  /**
+   * Executes a YAML workflow, running portable nodes (`template`, `json`, `guard`, `coalesce`,
+   * `rank`, `switch`) synchronously inside WASM and dispatching external nodes through `WorkerPool`.
    */
   async run(yaml, options = {}) {
     let pool = options.pool ?? null;
@@ -141,6 +216,21 @@ export class Dagobert {
     if (options.resumeFrom) {
       sessionOpts.resume_from = options.resumeFrom;
     }
+    if (options.inputs !== undefined && options.inputs !== null) {
+      sessionOpts.inputs = options.inputs;
+    }
+    const cacheEnabled = Boolean(options.cache);
+    const mutableCacheStore =
+      options.cache && typeof options.cache === "object" && !Array.isArray(options.cache)
+        ? options.cache
+        : null;
+    if (options.cache !== undefined && options.cache !== null && options.cache !== false) {
+      sessionOpts.cache = options.cache;
+    }
+    const traceEnabled = Boolean(options.trace);
+    if (traceEnabled) {
+      sessionOpts.trace = true;
+    }
 
     const emit = typeof options.onEvent === "function" ? options.onEvent : null;
     const optsStr = JSON.stringify(sessionOpts);
@@ -154,7 +244,13 @@ export class Dagobert {
     }
 
     const inFlightTransports = new Map();
+    const retryTimers = new Set();
     let aborted = false;
+
+    const clearRetryTimers = () => {
+      for (const t of retryTimers) clearTimeout(t);
+      retryTimers.clear();
+    };
 
     try {
       return await new Promise((resolve, reject) => {
@@ -162,6 +258,7 @@ export class Dagobert {
 
         const finishRun = () => {
           if (settled) return;
+          clearRetryTimers();
           const ok = this.#exports.dagobert_session_report(handle);
           const report = this.#readOutputJson();
           settled = true;
@@ -170,15 +267,51 @@ export class Dagobert {
             reject(new DagobertError(report?.error ?? "Failed to finalize report"));
             return;
           }
-          resolve({
+          let cacheSnapshot = undefined;
+          if (cacheEnabled && typeof this.#exports.dagobert_session_cache === "function") {
+            const cacheOk = this.#exports.dagobert_session_cache(handle);
+            const cachePayload = this.#readOutputJson();
+            if (cacheOk && cachePayload?.ok) {
+              cacheSnapshot = {
+                version: cachePayload.version ?? 1,
+                entries: cachePayload.entries ?? [],
+              };
+              if (mutableCacheStore) {
+                mutableCacheStore.version = cacheSnapshot.version;
+                mutableCacheStore.entries = cacheSnapshot.entries;
+              }
+            }
+          }
+          let traceSnapshot = undefined;
+          if (traceEnabled && typeof this.#exports.dagobert_session_trace === "function") {
+            const traceOk = this.#exports.dagobert_session_trace(handle);
+            const tracePayload = this.#readOutputJson();
+            if (traceOk && tracePayload?.ok) {
+              traceSnapshot = {
+                displayTimeUnit: tracePayload.displayTimeUnit ?? "ms",
+                traceEvents: tracePayload.traceEvents ?? [],
+              };
+            }
+          }
+          const finalReport = {
             succeeded: report.succeeded,
             failed: report.failed,
             skipped: report.skipped,
+            conditionSkipped: report.condition_skipped ?? 0,
+            cached: report.cached ?? 0,
             canceled: report.canceled,
             totalInputTokens: report.total_input_tokens,
             totalOutputTokens: report.total_output_tokens,
+            outputs: report.outputs ?? {},
             results: report.results,
-          });
+          };
+          if (cacheSnapshot !== undefined) {
+            finalReport.cache = cacheSnapshot;
+          }
+          if (traceSnapshot !== undefined) {
+            finalReport.trace = traceSnapshot;
+          }
+          resolve(finalReport);
         };
 
         const emitCheckpoint = () => {
@@ -193,6 +326,7 @@ export class Dagobert {
         const onAbort = () => {
           if (aborted || settled) return;
           aborted = true;
+          clearRetryTimers();
           const ok = this.#exports.dagobert_session_cancel(handle);
           const cancelRes = this.#readOutputJson();
           if (ok && cancelRes?.cancel_ids) {
@@ -219,15 +353,67 @@ export class Dagobert {
           options.signal.addEventListener("abort", onAbort, { once: true });
         }
 
+        const scheduleRetry = (retryInfo) => {
+          if (settled || aborted) return;
+          const delayMs = Math.max(0, Number(retryInfo.delay_ms ?? 0));
+          if (emit) {
+            emit({
+              type: "node_retrying",
+              index: retryInfo.index,
+              node: retryInfo.node,
+              attempt: retryInfo.attempt,
+              maxAttempts: retryInfo.max_attempts,
+              delayMs,
+              reason: retryInfo.reason,
+            });
+          }
+          const timer = setTimeout(() => {
+            retryTimers.delete(timer);
+            if (settled || aborted) return;
+            if (typeof this.#exports.dagobert_session_wake_retry !== "function") {
+              settled = true;
+              clearRetryTimers();
+              cleanupAbort();
+              reject(new DagobertError("dagobert.wasm is missing dagobert_session_wake_retry"));
+              return;
+            }
+            const woke = this.#exports.dagobert_session_wake_retry(handle, retryInfo.index);
+            const wokePayload = this.#readOutputJson();
+            if (!woke || !wokePayload?.ok) {
+              settled = true;
+              clearRetryTimers();
+              cleanupAbort();
+              reject(new DagobertError(wokePayload?.error ?? "Failed to wake retry timer"));
+              return;
+            }
+            pump();
+          }, delayMs);
+          retryTimers.add(timer);
+        };
+
         const pump = () => {
           if (settled || aborted) return;
           const ok = this.#exports.dagobert_session_step(handle);
           const step = this.#readOutputJson();
           if (!ok || !step?.ok) {
             settled = true;
+            clearRetryTimers();
             cleanupAbort();
             reject(new DagobertError(step?.error ?? "Scheduler step failed"));
             return;
+          }
+
+          if (step.cached_completed?.length > 0) {
+            for (const res of step.cached_completed) {
+              if (emit) {
+                emit({
+                  type: "node_cached",
+                  node: res.node,
+                  result: res,
+                });
+              }
+            }
+            emitCheckpoint();
           }
 
           if (step.local_completed?.length > 0) {
@@ -242,6 +428,22 @@ export class Dagobert {
               }
             }
             emitCheckpoint();
+          }
+
+          if (step.skipped_nodes?.length > 0 && emit) {
+            for (const sk of step.skipped_nodes) {
+              emit({
+                type: "node_skipped",
+                node: sk.node,
+                reason: sk.reason,
+              });
+            }
+          }
+
+          if (step.scheduled_retries?.length > 0) {
+            for (const retryInfo of step.scheduled_retries) {
+              scheduleRetry(retryInfo);
+            }
           }
 
           for (const submitMsg of step.dispatch) {
@@ -319,11 +521,26 @@ export class Dagobert {
           const completed = this.#readOutputJson();
           if (!ok || !completed?.ok) {
             settled = true;
+            clearRetryTimers();
             cleanupAbort();
             reject(new DagobertError(completed?.error ?? "Failed to apply worker result"));
             return;
           }
-          if (emit) {
+          if (completed.skipped_nodes?.length > 0 && emit) {
+            for (const sk of completed.skipped_nodes) {
+              emit({
+                type: "node_skipped",
+                node: sk.node,
+                reason: sk.reason,
+              });
+            }
+          }
+          if (completed.retry) {
+            scheduleRetry(completed.retry);
+            pump();
+            return;
+          }
+          if (emit && completed.result) {
             const res = completed.result;
             emit({
               type: res.status === "succeeded" ? "node_succeeded" : "node_failed",
@@ -341,6 +558,7 @@ export class Dagobert {
         pump();
       });
     } finally {
+      clearRetryTimers();
       this.#exports.dagobert_session_free(handle);
     }
   }
@@ -446,21 +664,55 @@ class InlineWorkerTransport {
     const controller = new AbortController();
     this.#active.set(submitMsg.id, controller);
     const start = performance.now();
-    try {
-      const out = await fn(
+    const timeoutMs =
+      typeof submitMsg.timeout_ms === "number" && submitMsg.timeout_ms > 0
+        ? submitMsg.timeout_ms
+        : null;
+    const timeoutReason = timeoutMs !== null ? `timed out after ${timeoutMs}ms` : null;
+    let timedOut = false;
+    let timer = null;
+
+    const taskPromise = Promise.resolve().then(() =>
+      fn(
         {
           id: submitMsg.id,
           nodeId: submitMsg.node_id,
           with: submitMsg.with ?? {},
           inputs: submitMsg.inputs ?? [],
+          workflowInputs: submitMsg.workflow_inputs ?? [],
         },
         {
           signal: controller.signal,
           emitChunk: (delta) => {
-            if (delta && onChunk) onChunk(String(delta));
+            if (!controller.signal.aborted && delta && onChunk) onChunk(String(delta));
           },
         },
-      );
+      ),
+    );
+    taskPromise.catch(() => {});
+
+    try {
+      const out = await (timeoutMs !== null
+        ? Promise.race([
+            taskPromise,
+            new Promise((_, rejectTimeout) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+                rejectTimeout(new Error(timeoutReason));
+              }, timeoutMs);
+            }),
+          ])
+        : taskPromise);
+
+      if (timedOut) {
+        return {
+          type: "result",
+          id: submitMsg.id,
+          failure: timeoutReason,
+          duration_ms: Math.max(0, Math.round(performance.now() - start)),
+        };
+      }
       if (controller.signal.aborted) {
         return {
           type: "result",
@@ -483,14 +735,17 @@ class InlineWorkerTransport {
       return {
         type: "result",
         id: submitMsg.id,
-        failure: controller.signal.aborted
-          ? "canceled"
-          : err instanceof Error
-            ? err.message
-            : String(err),
+        failure: timedOut
+          ? timeoutReason
+          : controller.signal.aborted
+            ? "canceled"
+            : err instanceof Error
+              ? err.message
+              : String(err),
         duration_ms: Math.max(0, Math.round(performance.now() - start)),
       };
     } finally {
+      if (timer !== null) clearTimeout(timer);
       this.#active.delete(submitMsg.id);
     }
   }
@@ -521,12 +776,16 @@ export class WebSocketWorkerTransport {
     const WS = options.WebSocket ?? globalThis.WebSocket;
     if (!WS) throw new DagobertError("Global WebSocket API is not available");
 
+    const token =
+      typeof options.token === "string" && options.token.length > 0 ? options.token : null;
+    const protocols = token ? ["dagobert.v1", `bearer.${token}`] : ["dagobert.v1"];
+
     return new Promise((resolve, reject) => {
-      const ws = new WS(url);
+      const ws = new WS(url, protocols);
       const transport = new WebSocketWorkerTransport(ws);
       let readyResolved = false;
 
-      const timeoutMs = options.connectTimeoutMs ?? 5000;
+      const timeoutMs = options.connectTimeoutMs ?? options.timeoutMs ?? 5000;
       const timer = setTimeout(() => {
         if (!readyResolved) {
           readyResolved = true;
@@ -601,7 +860,27 @@ export class WebSocketWorkerTransport {
       return Promise.reject(new DagobertError("Worker WebSocket is not open"));
     }
     return new Promise((resolve, reject) => {
-      this.#pending.set(submitMsg.id, { resolve, reject, onChunk });
+      const timeoutMs =
+        typeof submitMsg.timeout_ms === "number" && submitMsg.timeout_ms > 0
+          ? submitMsg.timeout_ms
+          : null;
+      let timer = null;
+      if (timeoutMs !== null) {
+        const start = performance.now();
+        timer = setTimeout(() => {
+          const entry = this.#pending.get(submitMsg.id);
+          if (!entry) return;
+          this.#pending.delete(submitMsg.id);
+          this.cancel(submitMsg.id);
+          entry.resolve({
+            type: "result",
+            id: submitMsg.id,
+            failure: `timed out after ${timeoutMs}ms`,
+            duration_ms: Math.max(0, Math.round(performance.now() - start)),
+          });
+        }, timeoutMs + 250);
+      }
+      this.#pending.set(submitMsg.id, { resolve, reject, onChunk, timer });
       this.#ws.send(JSON.stringify(submitMsg));
     });
   }
@@ -633,6 +912,7 @@ export class WebSocketWorkerTransport {
     if (msg.type === "result") {
       const entry = this.#pending.get(msg.id);
       if (entry) {
+        if (entry.timer) clearTimeout(entry.timer);
         this.#pending.delete(msg.id);
         entry.resolve(msg);
       }
@@ -641,6 +921,7 @@ export class WebSocketWorkerTransport {
     if (msg.type === "error" && msg.id) {
       const entry = this.#pending.get(msg.id);
       if (entry) {
+        if (entry.timer) clearTimeout(entry.timer);
         this.#pending.delete(msg.id);
         entry.resolve({
           type: "result",
@@ -654,6 +935,7 @@ export class WebSocketWorkerTransport {
 
   #failAll(reason) {
     for (const [id, entry] of this.#pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
       entry.resolve({
         type: "result",
         id,
@@ -738,7 +1020,27 @@ export class MessagePortWorkerTransport {
       return Promise.reject(new DagobertError("MessagePort worker is closed"));
     }
     return new Promise((resolve, reject) => {
-      this.#pending.set(submitMsg.id, { resolve, reject, onChunk });
+      const timeoutMs =
+        typeof submitMsg.timeout_ms === "number" && submitMsg.timeout_ms > 0
+          ? submitMsg.timeout_ms
+          : null;
+      let timer = null;
+      if (timeoutMs !== null) {
+        const start = performance.now();
+        timer = setTimeout(() => {
+          const entry = this.#pending.get(submitMsg.id);
+          if (!entry) return;
+          this.#pending.delete(submitMsg.id);
+          this.cancel(submitMsg.id);
+          entry.resolve({
+            type: "result",
+            id: submitMsg.id,
+            failure: `timed out after ${timeoutMs}ms`,
+            duration_ms: Math.max(0, Math.round(performance.now() - start)),
+          });
+        }, timeoutMs + 250);
+      }
+      this.#pending.set(submitMsg.id, { resolve, reject, onChunk, timer });
       this.#port.postMessage(submitMsg);
     });
   }
@@ -757,6 +1059,7 @@ export class MessagePortWorkerTransport {
       this.#port.close();
     }
     for (const [id, entry] of this.#pending.entries()) {
+      if (entry.timer) clearTimeout(entry.timer);
       entry.resolve({ type: "result", id, failure: "worker closed", duration_ms: 0 });
     }
     this.#pending.clear();
@@ -773,6 +1076,7 @@ export class MessagePortWorkerTransport {
     if (msg.type === "result") {
       const entry = this.#pending.get(msg.id);
       if (entry) {
+        if (entry.timer) clearTimeout(entry.timer);
         this.#pending.delete(msg.id);
         entry.resolve(msg);
       }

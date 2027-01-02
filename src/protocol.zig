@@ -14,8 +14,10 @@ pub const Submit = struct {
     id: []const u8,
     node_id: []const u8,
     node_type: []const u8,
+    timeout_ms: ?u64 = null,
     with: std.json.ObjectMap = .empty,
     inputs: []const Executor.Input = &.{},
+    workflow_inputs: []const Executor.Input = &.{},
 };
 
 pub const ClientMessage = union(enum) {
@@ -82,6 +84,10 @@ fn writeClientJson(jw: *std.json.Stringify, msg: ClientMessage) !void {
             try jw.write(s.node_id);
             try jw.objectField("node_type");
             try jw.write(s.node_type);
+            if (s.timeout_ms) |tms| {
+                try jw.objectField("timeout_ms");
+                try jw.write(tms);
+            }
             try jw.objectField("with");
             try jw.write(std.json.Value{ .object = s.with });
             try jw.objectField("inputs");
@@ -95,6 +101,19 @@ fn writeClientJson(jw: *std.json.Stringify, msg: ClientMessage) !void {
                 try jw.endObject();
             }
             try jw.endArray();
+            if (s.workflow_inputs.len > 0) {
+                try jw.objectField("workflow_inputs");
+                try jw.beginArray();
+                for (s.workflow_inputs) |wi| {
+                    try jw.beginObject();
+                    try jw.objectField("node");
+                    try jw.write(wi.node);
+                    try jw.objectField("output");
+                    try jw.write(wi.output);
+                    try jw.endObject();
+                }
+                try jw.endArray();
+            }
         },
         .cancel => |c| {
             try jw.objectField("type");
@@ -193,39 +212,35 @@ pub fn decodeClient(arena: Allocator, bytes: []const u8, diag: *[]const u8) Erro
         return .{ .hello = .{ .protocol = proto } };
     }
     if (std.mem.eql(u8, kind, "submit")) {
-        try allowOnly(arena, obj, &.{ "type", "id", "node_id", "node_type", "with", "inputs" }, diag);
+        try allowOnly(arena, obj, &.{ "type", "id", "node_id", "node_type", "timeout_ms", "with", "inputs", "workflow_inputs" }, diag);
         const id = try requireString(obj, "id", false, diag);
         const node_id = try requireString(obj, "node_id", false, diag);
         const node_type = try requireString(obj, "node_type", false, diag);
+        const timeout_ms: ?u64 = if (obj.get("timeout_ms")) |tv| switch (tv) {
+            .null => null,
+            .integer => |i| blk: {
+                if (i <= 0) return fail(diag, "\"timeout_ms\" must be a positive integer");
+                break :blk @intCast(i);
+            },
+            else => return fail(diag, "\"timeout_ms\" must be a positive integer"),
+        } else null;
         const with_map: std.json.ObjectMap = if (obj.get("with")) |w| switch (w) {
             .object => |m| m,
             .null => .empty,
             else => return fail(diag, "\"with\" must be an object"),
         } else .empty;
 
-        const inputs: []const Executor.Input = if (obj.get("inputs")) |ins| switch (ins) {
-            .array => |arr| blk: {
-                const slice = try arena.alloc(Executor.Input, arr.items.len);
-                for (arr.items, slice) |item, *dst| {
-                    if (item != .object) return fail(diag, "each input must be an object");
-                    try allowOnly(arena, item.object, &.{ "node", "output" }, diag);
-                    dst.* = .{
-                        .node = try requireString(item.object, "node", false, diag),
-                        .output = try requireString(item.object, "output", true, diag),
-                    };
-                }
-                break :blk slice;
-            },
-            .null => &.{},
-            else => return fail(diag, "\"inputs\" must be an array"),
-        } else &.{};
+        const inputs = try parseInputArray(arena, obj.get("inputs"), "inputs", diag);
+        const workflow_inputs = try parseInputArray(arena, obj.get("workflow_inputs"), "workflow_inputs", diag);
 
         return .{ .submit = .{
             .id = id,
             .node_id = node_id,
             .node_type = node_type,
+            .timeout_ms = timeout_ms,
             .with = with_map,
             .inputs = inputs,
+            .workflow_inputs = workflow_inputs,
         } };
     }
     if (std.mem.eql(u8, kind, "cancel")) {
@@ -355,6 +370,34 @@ fn requireU32(v: std.json.Value, _: []const u8, diag: *[]const u8) Error!u32 {
     return @intCast(v.integer);
 }
 
+fn parseInputArray(
+    arena: Allocator,
+    maybe_val: ?std.json.Value,
+    field_name: []const u8,
+    diag: *[]const u8,
+) Error![]const Executor.Input {
+    const ins = maybe_val orelse return &.{};
+    return switch (ins) {
+        .array => |arr| blk: {
+            const slice = try arena.alloc(Executor.Input, arr.items.len);
+            for (arr.items, slice) |item, *dst| {
+                if (item != .object) return fail(diag, "each input must be an object");
+                try allowOnly(arena, item.object, &.{ "node", "output" }, diag);
+                dst.* = .{
+                    .node = try requireString(item.object, "node", false, diag),
+                    .output = try requireString(item.object, "output", true, diag),
+                };
+            }
+            break :blk slice;
+        },
+        .null => &.{},
+        else => {
+            diag.* = try std.fmt.allocPrint(arena, "\"{s}\" must be an array", .{field_name});
+            return error.InvalidMessage;
+        },
+    };
+}
+
 fn parseUsage(arena: Allocator, obj: std.json.ObjectMap, diag: *[]const u8) Error!Executor.Usage {
     try allowOnly(arena, obj, &.{ "model", "input_tokens", "output_tokens" }, diag);
     var u: Executor.Usage = .{};
@@ -393,14 +436,20 @@ test "round-trips client and server protocol frames and rejects unknown fields" 
         .id = "r1",
         .node_id = "fetch",
         .node_type = "shell",
+        .timeout_ms = 2500,
         .with = with,
         .inputs = &.{.{ .node = "up", .output = "val" }},
+        .workflow_inputs = &.{.{ .node = "topic", .output = "zig" }},
     } });
     const decoded_client = try decodeClient(a, submit_bytes, &diag);
     try testing.expectEqualStrings("r1", decoded_client.submit.id);
     try testing.expectEqualStrings("fetch", decoded_client.submit.node_id);
+    try testing.expectEqual(2500, decoded_client.submit.timeout_ms.?);
     try testing.expectEqualStrings("echo hi", decoded_client.submit.with.get("command").?.string);
     try testing.expectEqualStrings("val", decoded_client.submit.inputs[0].output);
+    try testing.expectEqual(1, decoded_client.submit.workflow_inputs.len);
+    try testing.expectEqualStrings("topic", decoded_client.submit.workflow_inputs[0].node);
+    try testing.expectEqualStrings("zig", decoded_client.submit.workflow_inputs[0].output);
 
     const res_bytes = try encodeServer(a, .{ .result = .{
         .id = "r1",

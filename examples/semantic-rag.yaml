@@ -1,0 +1,186 @@
+# Showcases declared workflow `outputs:`, content-addressed `cache: true` node
+# memoization, zero-hop `switch` routing, zero-hop `rank` retrieval (both BM25
+# lexical and cosine vector similarity), `when` branching, `join: any`
+# convergence with `coalesce`, and `guard` policy assertions.
+#
+# Validate, inspect waves, or run offline in lexical mode (zero API keys needed):
+#   ./bin/dagobert validate -input query="How does WASM zero-hop scheduling work?" examples/semantic-rag.yaml
+#   ./bin/dagobert plan -input query="How does WASM zero-hop scheduling work?" examples/semantic-rag.yaml
+#   ./bin/dagobert run \
+#     -input query="How does WASM zero-hop scheduling work?" \
+#     -cache rag.cache.json \
+#     -outputs-only \
+#     examples/semantic-rag.yaml
+#
+# Run full vector embedding + LLM synthesis mode when OPENAI_API_KEY is set:
+#   OPENAI_API_KEY=... ./bin/dagobert run \
+#     -input query="How does WASM zero-hop scheduling work?" \
+#     -input mode=vector \
+#     -input audience=executive \
+#     -cache rag.cache.json \
+#     -outputs rag.outputs.json \
+#     examples/semantic-rag.yaml
+name: semantic-rag
+inputs:
+  query:
+    type: string
+    required: true
+    description: Question to answer against the architecture knowledge base
+  audience:
+    type: string
+    default: engineer
+    description: Target reader persona ("engineer", "executive", or "support")
+  mode:
+    type: string
+    default: lexical
+    description: Retrieval & synthesis mode ("lexical" offline BM25 or "vector" OpenAI embed + LLM)
+
+nodes:
+  - id: persona
+    type: switch
+    cache: true
+    with:
+      on: "{{inputs.audience}}"
+      cases:
+        engineer: "Focus on sans-I/O Zig scheduling, ThreadSanitizer safety, and zero-hop WASM execution."
+        executive: "Highlight deterministic reliability, token savings from SHA-256 memoization, and zero-dependency deployment."
+        support: "Provide step-by-step CLI flags, checkpoint/cache recovery tips, and clear diagnostics."
+      default: "Provide a concise technical overview grounded strictly in retrieved documents."
+
+  - id: lexical_hits
+    type: rank
+    cache: true
+    when:
+      input: mode
+      equals: lexical
+    with:
+      metric: bm25
+      query: "{{inputs.query}}"
+      top_k: 2
+      output_format: results
+      candidates:
+        - id: doc-scheduler
+          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving bounded concurrency, retries, when predicates, join:any, and SHA-256 node memoization."
+        - id: doc-wasm
+          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch nodes zero-hop in WebAssembly memory while multiplexing worker nodes over WebSockets and MessagePorts."
+        - id: doc-security
+          text: "Secrets resolve exclusively from environment variables at runtime and are omitted from checkpoints, memoization caches, dry-run plans, and Chrome Trace timelines."
+        - id: doc-plan
+          text: "dagobert plan computes parallel topological execution waves and statically predicts run, seeded, cached, skip_condition, and conditional node actions."
+
+  - id: query_vec
+    type: embed
+    cache: true
+    when:
+      input: mode
+      equals: vector
+    timeout_ms: 10000
+    retry:
+      max_attempts: 2
+      backoff_ms: 200
+      max_backoff_ms: 1000
+    with:
+      model: text-embedding-3-small
+      api_key_env: OPENAI_API_KEY
+      input: "{{inputs.query}}"
+      dimensions: 4
+      normalize: true
+
+  - id: vector_hits
+    type: rank
+    cache: true
+    depends_on: [query_vec]
+    when:
+      input: mode
+      equals: vector
+    with:
+      metric: cosine
+      query_from: query_vec
+      top_k: 2
+      output_format: results
+      candidates:
+        - id: doc-scheduler
+          vector: [0.65, 0.55, 0.40, 0.33]
+          text: "Scheduler.zig is a single-owner sans-I/O DAG state machine driving bounded concurrency, retries, when predicates, join:any, and SHA-256 node memoization."
+        - id: doc-wasm
+          vector: [0.91, 0.32, 0.18, 0.19]
+          text: "dagobert.wasm runs template, json, guard, coalesce, rank, and switch nodes zero-hop in WebAssembly memory while multiplexing worker nodes over WebSockets and MessagePorts."
+        - id: doc-security
+          vector: [0.15, 0.22, 0.94, 0.21]
+          text: "Secrets resolve exclusively from environment variables at runtime and are omitted from checkpoints, memoization caches, dry-run plans, and Chrome Trace timelines."
+        - id: doc-plan
+          vector: [0.42, 0.78, 0.25, 0.39]
+          text: "dagobert plan computes parallel topological execution waves and statically predicts run, seeded, cached, skip_condition, and conditional node actions."
+
+  - id: context
+    type: coalesce
+    depends_on: [vector_hits, lexical_hits]
+    join: any
+    with:
+      prefer: [vector_hits, lexical_hits]
+      require_non_empty: true
+
+  - id: offline_answer
+    type: template
+    cache: true
+    depends_on: [persona, context]
+    when:
+      input: mode
+      equals: lexical
+    with:
+      template: '{"mode":"lexical","audience":"{{inputs.audience}}","guidance":"{{persona}}","matches":{{context}}}'
+
+  - id: llm_answer
+    type: llm
+    cache: true
+    depends_on: [persona, context]
+    when:
+      input: mode
+      equals: vector
+    timeout_ms: 15000
+    retry:
+      max_attempts: 2
+      backoff_ms: 250
+      max_backoff_ms: 1500
+    with:
+      provider: openai
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      system: "{{persona}}"
+      prompt: "Answer '{{inputs.query}}' using only these ranked matches: {{context}}"
+      temperature: 0.0
+      response_format:
+        type: json_object
+
+  - id: converged
+    type: coalesce
+    depends_on: [llm_answer, offline_answer]
+    join: any
+    with:
+      prefer: [llm_answer, offline_answer]
+      require_non_empty: true
+
+  - id: verified
+    type: guard
+    depends_on: [converged]
+    with:
+      not_empty: true
+      format: json_object
+      forbid: ["OPENAI_API_KEY", "sk-"]
+
+outputs:
+  top_doc_id:
+    node: context
+    pointer: /0/id
+    description: Identifier of the highest-ranked knowledge base entry
+  top_doc_text:
+    node: context
+    pointer: /0/item/text
+    description: Full text of the highest-ranked knowledge base entry
+  guidance: persona
+  mode:
+    node: verified
+    pointer: /mode
+    default: vector
+    description: Active retrieval mode
+  payload: verified

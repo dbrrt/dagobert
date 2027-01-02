@@ -2,6 +2,7 @@
 //! Implementations must be safe for concurrent use and honour cancelation.
 
 const std = @import("std");
+const workflow = @import("workflow.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -59,8 +60,10 @@ pub const Usage = struct {
 pub const Request = struct {
     node_id: []const u8,
     with: std.json.ObjectMap = .empty,
-    /// One per direct dependency, sorted by node ID.
+    /// One per direct succeeded dependency, sorted by node ID.
     inputs: []const Input = &.{},
+    /// Validated top-level workflow inputs, sorted by input name.
+    workflow_inputs: []const Input = &.{},
     /// Optional streaming delta sink.
     on_chunk: ?ChunkSink = null,
 };
@@ -72,10 +75,26 @@ pub const Outcome = struct {
     usage: Usage = .{},
 };
 
+/// What a node's configuration may refer to.
+pub const References = struct {
+    /// Declared top-level workflow inputs.
+    inputs: []const workflow.InputSpec = &.{},
+    /// The node's direct dependencies.
+    depends_on: []const []const u8 = &.{},
+
+    pub fn dependsOn(r: References, id: []const u8) bool {
+        for (r.depends_on) |dep| if (std.mem.eql(u8, dep, id)) return true;
+        return false;
+    }
+};
+
 pub const VTable = struct {
     /// Checks a node's configuration without side effects. Returns a message
     /// describing the problem, or null if there is none.
     validate: *const fn (ptr: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8,
+    /// Checks that the nodes and workflow inputs named in a configuration that
+    /// passed `validate` exist. Null if the node type has no such references.
+    validateReferences: ?*const fn (ptr: ?*const anyopaque, arena: Allocator, with: std.json.ObjectMap, refs: References) Allocator.Error!?[]const u8 = null,
     /// The outcome is allocated in `arena`, which other nodes use at the same
     /// time and which lives until the run ends. Return `error.Canceled`, or an
     /// outcome with a failure, when canceled.
@@ -86,6 +105,11 @@ pub const ExecuteError = Allocator.Error || Io.Cancelable;
 
 pub fn validate(e: Executor, arena: Allocator, with: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     return e.vtable.validate(e.ptr, arena, with);
+}
+
+pub fn validateReferences(e: Executor, arena: Allocator, with: std.json.ObjectMap, refs: References) Allocator.Error!?[]const u8 {
+    const check = e.vtable.validateReferences orelse return null;
+    return check(e.ptr, arena, with, refs);
 }
 
 pub fn execute(e: Executor, arena: Allocator, io: Io, request: Request) ExecuteError!Outcome {
