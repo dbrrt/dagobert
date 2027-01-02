@@ -27,6 +27,7 @@ pub const executors = struct {
     pub const coalesce = @import("executor/coalesce.zig");
     pub const rank = @import("executor/rank.zig");
     pub const @"switch" = @import("executor/switch.zig");
+    pub const chunk = @import("executor/chunk.zig");
     pub const http = @import("executor/http.zig");
     pub const embed = @import("executor/embed.zig");
     pub const llm = @import("executor/llm.zig");

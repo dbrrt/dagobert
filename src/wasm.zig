@@ -1,7 +1,7 @@
 //! WebAssembly C-ABI and linear-memory session interface for browser runtimes.
 //!
 //! Exposes instant client-side workflow validation, zero-hop in-WASM execution
-//! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`),
+//! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`),
 //! and step-driven generation of worker `submit` / `cancel` frames for remote
 //! WebSocket or local browser Web Workers.
 
@@ -16,6 +16,7 @@ const protocol = @import("protocol.zig");
 const Scheduler = @import("Scheduler.zig");
 const Trace = @import("Trace.zig");
 const workflow = @import("workflow.zig");
+const chunk_exec = @import("executor/chunk.zig");
 const coalesce_exec = @import("executor/coalesce.zig");
 const embed_exec = @import("executor/embed.zig");
 const guard_exec = @import("executor/guard.zig");
@@ -92,7 +93,8 @@ fn isPortableBuiltin(node_type: []const u8) bool {
         std.mem.eql(u8, node_type, "guard") or
         std.mem.eql(u8, node_type, "coalesce") or
         std.mem.eql(u8, node_type, "rank") or
-        std.mem.eql(u8, node_type, "switch");
+        std.mem.eql(u8, node_type, "switch") or
+        std.mem.eql(u8, node_type, "chunk");
 }
 
 const BuiltinCheck = union(enum) {
@@ -107,6 +109,7 @@ fn validateBuiltinConfig(arena: Allocator, node_type: []const u8, with: std.json
     if (std.mem.eql(u8, node_type, "coalesce")) return .{ .checked = try coalesce_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "rank")) return .{ .checked = try rank_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "switch")) return .{ .checked = try switch_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "chunk")) return .{ .checked = try chunk_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "http")) return .{ .checked = try http_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "embed")) return .{ .checked = try embed_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "llm")) return .{ .checked = try llm_exec.validateConfig(arena, with) };
@@ -120,6 +123,7 @@ fn validateBuiltinReferences(arena: Allocator, node_type: []const u8, with: std.
     if (std.mem.eql(u8, node_type, "coalesce")) return coalesce_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "rank")) return rank_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "http")) return http_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "embed")) return embed_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "llm")) return llm_exec.validateConfigReferences(arena, with, refs);
@@ -145,6 +149,7 @@ fn evalPortable(arena: Allocator, node_type: []const u8, req: Executor.Request) 
     if (std.mem.eql(u8, node_type, "coalesce")) return coalesce_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "rank")) return rank_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.eval(arena, req);
     unreachable;
 }
 
@@ -223,7 +228,7 @@ fn validateWorkflowForWasm(
     return graph;
 }
 
-const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch" };
+const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk" };
 
 pub export fn dagobert_abi_version() u32 {
     return protocol.protocol_version;
@@ -2148,4 +2153,74 @@ test "WASM validates guard from references and executes recursive guard schema z
     const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
     try testing.expect(rep.object.get("succeeded").?.bool);
     try testing.expectEqualStrings("yes", rep.object.get("outputs").?.object.get("verdict").?.string);
+}
+
+test "wasm executes zero-hop chunk into rank without workers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bad_ref_yaml =
+        \\name: bad-chunk-ref
+        \\nodes:
+        \\  - id: c
+        \\    type: chunk
+        \\    with:
+        \\      from: missing_doc
+    ;
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(bad_ref_yaml.ptr, bad_ref_yaml.len, null, 0));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "must be listed in depends_on") != null);
+
+    const yaml_src =
+        \\name: wasm-chunk-rank
+        \\nodes:
+        \\  - id: doc
+        \\    type: template
+        \\    with:
+        \\      template: |
+        \\        # Intro
+        \\        Portable WebAssembly workflow engine.
+        \\
+        \\        # Guardrails
+        \\        Recursive JSON Schema checks run zero-hop in WASM memory.
+        \\  - id: chunks
+        \\    type: chunk
+        \\    depends_on: [doc]
+        \\    with:
+        \\      from: doc
+        \\      strategy: markdown
+        \\      max_chars: 90
+        \\  - id: best
+        \\    type: rank
+        \\    depends_on: [chunks]
+        \\    with:
+        \\      metric: bm25
+        \\      query: "recursive JSON Schema"
+        \\      candidates_from: chunks
+        \\      top_k: 1
+        \\outputs:
+        \\  top_heading:
+        \\    node: best
+        \\    pointer: /0/item/heading
+        \\  top_id:
+        \\    node: best
+        \\    pointer: /0/id
+    ;
+
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(yaml_src.ptr, yaml_src.len, null, 0));
+    const h = dagobert_session_new(yaml_src.ptr, yaml_src.len, null, 0);
+    try testing.expect(h != 0);
+    defer dagobert_session_free(h);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h));
+    const step_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(step_res.object.get("done").?.bool);
+    try testing.expectEqual(@as(usize, 0), step_res.object.get("dispatch").?.array.items.len);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    const outs = rep.object.get("outputs").?.object;
+    try testing.expectEqualStrings("Guardrails", outs.get("top_heading").?.string);
+    try testing.expectEqualStrings("chunk-1", outs.get("top_id").?.string);
 }

@@ -1728,3 +1728,68 @@ test "Engine combines numeric when thresholds, token budget, and guard JSON sche
     try testing.expectEqual(@as(usize, 1), rep_bad.failed);
     try testing.expect(std.mem.indexOf(u8, rep_bad.results[1].@"error", "schema violation at \"/score\"") != null);
 }
+
+test "chains portable chunk into rank candidates_from and template" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const chunk_exec = @import("executor/chunk.zig");
+    const rank_exec = @import("executor/rank.zig");
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "chunk", chunk_exec.executor },
+            .{ "rank", rank_exec.executor },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: chunk-rank-template
+        \\inputs:
+        \\  query: { type: string, default: "token budget limits" }
+        \\nodes:
+        \\  - id: split
+        \\    type: chunk
+        \\    with:
+        \\      strategy: markdown
+        \\      max_chars: 120
+        \\      text: |
+        \\        # Graph Export
+        \\        Exports Mermaid and Graphviz DOT diagrams from workflow DAGs.
+        \\
+        \\        # Token Budgets
+        \\        Enforces cumulative token budget limits sans-I/O in Scheduler.
+        \\
+        \\        # Worker Pool
+        \\        Dispatches external tasks over low-latency WebSocket frames.
+        \\  - id: retrieve
+        \\    type: rank
+        \\    depends_on: [split]
+        \\    with:
+        \\      metric: bm25
+        \\      query: "{{inputs.query}}"
+        \\      candidates_from: split
+        \\      top_k: 1
+        \\      output_format: text
+        \\  - id: answer
+        \\    type: template
+        \\    depends_on: [retrieve]
+        \\    with:
+        \\      template: "TOP: {{retrieve}}"
+        \\outputs:
+        \\  summary: answer
+    , &diag);
+
+    const rep = try engine.run(a, io, wf, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expect(std.mem.indexOf(u8, rep.outputs[0].value, "Token Budgets") != null);
+}

@@ -192,7 +192,7 @@ export class Dagobert {
 
   /**
    * Executes a YAML workflow, running portable nodes (`template`, `json`, `guard`, `coalesce`,
-   * `rank`, `switch`) synchronously inside WASM and dispatching external nodes through `WorkerPool`.
+   * `rank`, `switch`, `chunk`) synchronously inside WASM and dispatching external nodes through `WorkerPool`.
    */
   async run(yaml, options = {}) {
     let pool = options.pool ?? null;
