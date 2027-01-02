@@ -82,6 +82,7 @@ pub const PlannedNode = struct {
     cache_key: ?[]const u8 = null,
     timeout_ms: ?u64 = null,
     max_attempts: u32 = 1,
+    on_error: []const u8 = "fail",
 };
 
 pub const Wave = struct {
@@ -339,6 +340,7 @@ pub fn build(
             .cache_key = cache_keys[idx],
             .timeout_ms = node.timeout_ms,
             .max_attempts = node.retry.max_attempts,
+            .on_error = @tagName(node.on_error),
         };
     }
 
@@ -466,6 +468,10 @@ fn renderText(arena: Allocator, plan: Plan) Allocator.Error![]const u8 {
         }
         if (b.max_total_tokens) |n| {
             try out.print(arena, "{s} max_total_tokens={d}", .{ if (first) "" else ",", n });
+            first = false;
+        }
+        if (b.max_duration_ms) |n| {
+            try out.print(arena, "{s} max_duration_ms={d}", .{ if (first) "" else ",", n });
         }
         try out.append(arena, '\n');
     }
@@ -490,6 +496,7 @@ fn renderText(arena: Allocator, plan: Plan) Allocator.Error![]const u8 {
             if (node.cache) try out.appendSlice(arena, ", cache");
             if (node.max_attempts > 1) try out.print(arena, ", retry x{d}", .{node.max_attempts});
             if (node.timeout_ms) |ms| try out.print(arena, ", {d}ms", .{ms});
+            if (!std.mem.eql(u8, node.on_error, "fail")) try out.print(arena, ", {s}", .{node.on_error});
             if (!std.mem.eql(u8, node.join, "all")) try out.print(arena, ", join:{s}", .{node.join});
             try out.append(arena, ')');
             if (node.depends_on.len > 0) {
@@ -740,4 +747,58 @@ test "predicts static numeric when.input skip cascades in execution plans" {
     try testing.expectEqual(@as(i64, 1500), budget_obj.get("max_input_tokens").?.integer);
     try testing.expectEqual(@as(i64, 2000), budget_obj.get("max_total_tokens").?.integer);
     try testing.expect(budget_obj.get("max_output_tokens") == null);
+}
+
+test "predicts static starts_with, ends_with, is_empty skips and surfaces fallback + max_duration_ms" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: extended-plan
+        \\budget:
+        \\  max_duration_ms: 8000
+        \\inputs:
+        \\  tag: { type: string, default: "prod-eu" }
+        \\  empty_filter: { type: string, default: "" }
+        \\nodes:
+        \\  - id: fetch_live
+        \\    type: http
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: "[]"
+        \\    when:
+        \\      input: tag
+        \\      starts_with: "prod-"
+        \\  - id: skip_us
+        \\    type: template
+        \\    when:
+        \\      input: tag
+        \\      ends_with: "-us"
+        \\    with:
+        \\      template: us
+        \\  - id: only_when_non_empty
+        \\    type: template
+        \\    when:
+        \\      input: empty_filter
+        \\      is_empty: false
+        \\    with:
+        \\      template: filtered
+    , &diag);
+
+    const vertices = try a.alloc(dag.Node, wf.nodes.len);
+    for (wf.nodes, vertices) |n, *v| v.* = .{ .id = n.id, .depends_on = n.depends_on };
+    const graph = try dag.Graph.init(a, vertices, &diag);
+    const wf_inputs = try workflow.resolveInputsJson(a, wf.inputs, .empty, &diag);
+
+    const plan = try build(a, wf, graph, .{ .workflow_inputs = wf_inputs }, &diag);
+    try testing.expectEqual(@as(usize, 1), plan.summary.run);
+    try testing.expectEqual(@as(usize, 2), plan.summary.skip_condition);
+    try testing.expectEqualStrings("fallback", plan.nodes[0].on_error);
+    try testing.expectEqualStrings("fail", plan.nodes[1].on_error);
+
+    const txt = try formatPlan(a, plan, .text);
+    try testing.expect(std.mem.indexOf(u8, txt, "Budget: max_duration_ms=8000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, txt, "fallback") != null);
 }

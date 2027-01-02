@@ -95,6 +95,7 @@ const PendingBackoff = struct {
 const EngineEvent = union(enum) {
     node_done: NodeCompletion,
     retry_ready: usize,
+    deadline_reached: u64,
 };
 
 fn elapsedUs(io: Io, start: Io.Timestamp) u64 {
@@ -164,9 +165,16 @@ pub fn runOptions(
         @memset(pending_backoffs, .{});
     }
 
-    var events: Io.Queue(EngineEvent) = .init(try arena.alloc(EngineEvent, wf.nodes.len));
+    var events: Io.Queue(EngineEvent) = .init(try arena.alloc(EngineEvent, wf.nodes.len + 1));
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
+    if (wf.budget) |b| {
+        if (b.max_duration_ms) |limit_ms| {
+            if (scheduler.budget_exceeded == null) {
+                if (tasks.concurrent(io, waitDeadlineTimer, .{ io, &events, limit_ms })) |_| {} else |_| {}
+            }
+        }
+    }
 
     while (true) {
         while (scheduler.takeSkipped()) |sk| {
@@ -275,10 +283,25 @@ pub fn runOptions(
                 }
                 _ = try scheduler.releaseRetry(arena, idx);
             },
+            .deadline_reached => |limit_ms| {
+                const now_ms = @max(limit_ms +| 1, elapsedUs(io, run_start) / 1000);
+                try scheduler.noteElapsedMs(arena, now_ms);
+                if (!budget_logged) {
+                    if (scheduler.budget_exceeded) |reason| {
+                        budget_logged = true;
+                        e.logger.log(io, .WARN, "workflow budget exceeded", .{
+                            .workflow = wf.name,
+                            .reason = reason,
+                        });
+                        tasks.cancel(io);
+                    }
+                }
+            },
             .node_done => |*completion| {
                 defer completion.task_arena.deinit();
                 const owned = try cloneOutcome(arena, completion.outcome);
                 const node = wf.nodes[completion.index];
+                try scheduler.noteElapsedMs(arena, elapsedUs(io, run_start) / 1000);
                 const step_completion = try scheduler.completeOutcome(arena, completion.index, owned);
                 if (!budget_logged) {
                     if (scheduler.budget_exceeded) |reason| {
@@ -292,14 +315,29 @@ pub fn runOptions(
                 }
                 switch (step_completion) {
                     .finished => |res| {
+                        if (res.fallback_used) {
+                            e.logger.log(io, .WARN, "node recovered via fallback", .{
+                                .node = node.id,
+                                .type = node.type,
+                                .attempts = res.attempts,
+                                .@"error" = res.@"error",
+                            });
+                        }
                         if (options.trace) |tr| {
-                            const status_str = if (res.status == .succeeded)
+                            const status_str = if (res.fallback_used)
+                                "fallback"
+                            else if (res.status == .succeeded)
                                 "succeeded"
                             else if ((scheduler.canceled or scheduler.budget_exceeded != null) and std.mem.eql(u8, res.@"error", "canceled"))
                                 "canceled"
                             else
                                 "failed";
-                            const reason_opt = if (res.status == .succeeded) null else res.@"error";
+                            const reason_opt = if (res.fallback_used)
+                                res.@"error"
+                            else if (res.status == .succeeded)
+                                null
+                            else
+                                res.@"error";
                             try tr.recordNodeAttempt(
                                 arena,
                                 completion.index,
@@ -314,7 +352,7 @@ pub fn runOptions(
                             );
                         }
                         if (res.status == .succeeded) {
-                            if (node.cache) {
+                            if (!res.fallback_used and node.cache) {
                                 if (options.cache) |cache_store| {
                                     if (active_cache_keys[completion.index]) |key| {
                                         try cache_store.put(.{
@@ -465,6 +503,11 @@ fn cloneOutcome(arena: Allocator, raw: Executor.Outcome) Allocator.Error!Executo
 fn waitRetryTimer(io: Io, events: *Io.Queue(EngineEvent), index: usize, delay_ms: u64) void {
     io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake) catch return;
     events.putOneUncancelable(io, .{ .retry_ready = index }) catch unreachable;
+}
+
+fn waitDeadlineTimer(io: Io, events: *Io.Queue(EngineEvent), limit_ms: u64) void {
+    io.sleep(.fromMilliseconds(@intCast(limit_ms +| 1)), .awake) catch return;
+    events.putOneUncancelable(io, .{ .deadline_reached = limit_ms }) catch unreachable;
 }
 
 fn runNode(
@@ -1910,4 +1953,145 @@ test "combines parallel rank branches into aggregate flatten, stats, and numeric
     const rep_miss = try engine.runOptions(a, io, wf, .{ .inputs = miss_in }, &diag);
     try testing.expect(rep_miss.succeeded());
     try testing.expect(std.mem.startsWith(u8, rep_miss.outputs[0].value, "FALLBACK:"));
+}
+
+test "Engine recovers via on_error fallback after retries exhaust without poisoning Cache" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const FlakyUpstream = struct {
+        should_fail: std.atomic.Value(bool) = .init(true),
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn exec(self: *@This(), _: Allocator, _: Io, _: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (self.should_fail.load(.monotonic)) {
+                return .{ .failure = "upstream 502" };
+            }
+            return .{ .output = "{\"source\":\"live\"}" };
+        }
+    };
+
+    var upstream: FlakyUpstream = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "flaky_http", Fake(FlakyUpstream, FlakyUpstream.exec).executor(&upstream) },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: fallback-no-cache-poison
+        \\nodes:
+        \\  - id: fetch
+        \\    type: flaky_http
+        \\    cache: true
+        \\    retry:
+        \\      max_attempts: 2
+        \\      backoff_ms: 1
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback:
+        \\        source: degraded
+        \\  - id: render
+        \\    type: template
+        \\    depends_on: [fetch]
+        \\    with:
+        \\      template: "GOT:{{fetch}}"
+        \\outputs:
+        \\  summary: render
+    , &diag);
+
+    var cache_store: Cache = .init(testing.allocator);
+    defer cache_store.deinit();
+    var trace: Trace = .empty;
+
+    // Run 1: upstream fails twice -> recovers via fallback, unlocks `render`, does NOT cache fallback!
+    const rep1 = try engine.runOptions(a, io, wf, .{
+        .cache = &cache_store,
+        .trace = &trace,
+    }, &diag);
+    try testing.expect(rep1.succeeded());
+    try testing.expectEqual(@as(usize, 1), rep1.fallbacks_used);
+    try testing.expectEqual(@as(u32, 2), upstream.calls.load(.monotonic));
+    try testing.expect(rep1.results[0].fallback_used);
+    try testing.expectEqualStrings("upstream 502", rep1.results[0].@"error");
+    try testing.expectEqualStrings("GOT:{\"source\":\"degraded\"}", rep1.outputs[0].value);
+    try testing.expectEqual(@as(usize, 0), cache_store.count());
+
+    const trace_json = try trace.toJson(a);
+    try testing.expect(std.mem.indexOf(u8, trace_json, "\"status\":\"fallback\"") != null);
+    try testing.expect(std.mem.indexOf(u8, trace_json, "\"fallback_used\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, trace_json, "\"fallbacks_used\":1") != null);
+
+    // Run 2: upstream recovers -> executes live (since cache was not poisoned) and populates cache!
+    upstream.should_fail.store(false, .monotonic);
+    const rep2 = try engine.runOptions(a, io, wf, .{ .cache = &cache_store }, &diag);
+    try testing.expect(rep2.succeeded());
+    try testing.expectEqual(@as(usize, 0), rep2.fallbacks_used);
+    try testing.expect(!rep2.results[0].fallback_used);
+    try testing.expectEqualStrings("GOT:{\"source\":\"live\"}", rep2.outputs[0].value);
+    try testing.expectEqual(@as(usize, 1), cache_store.count());
+}
+
+test "Engine enforces budget.max_duration_ms deadline and does not mask canceled tasks with on_error fallback" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const SlowExec = struct {
+        fn exec(_: *@This(), _: Allocator, task_io: Io, _: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            try task_io.sleep(.fromMilliseconds(400), .awake);
+            return .{ .output = "too-late" };
+        }
+    };
+
+    var slow: SlowExec = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "slow_op", Fake(SlowExec, SlowExec.exec).executor(&slow) },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: deadline-budget
+        \\budget:
+        \\  max_duration_ms: 25
+        \\nodes:
+        \\  - id: slow_step
+        \\    type: slow_op
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: "should-not-mask-deadline"
+        \\  - id: after_slow
+        \\    type: template
+        \\    depends_on: [slow_step]
+        \\    with:
+        \\      template: "{{slow_step}}"
+    , &diag);
+
+    const rep = try engine.run(a, io, wf, &diag);
+    try testing.expect(!rep.succeeded());
+    try testing.expect(rep.budget_exceeded != null);
+    try testing.expect(std.mem.indexOf(u8, rep.budget_exceeded.?, "max_duration_ms budget exceeded") != null);
+    try testing.expectEqual(@as(usize, 0), rep.fallbacks_used);
+    try testing.expectEqual(Scheduler.Status.failed, rep.results[0].status);
+    try testing.expect(!rep.results[0].fallback_used);
+    try testing.expectEqual(Scheduler.Status.skipped, rep.results[1].status);
 }

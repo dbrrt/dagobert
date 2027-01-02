@@ -88,6 +88,17 @@ pub fn formatWhenSummary(arena: Allocator, pred: workflow.WhenPredicate) Allocat
         .lte => |v| {
             try out.print(arena, " <= {d}", .{v});
         },
+        .starts_with => |v| {
+            try out.appendSlice(arena, " starts_with ");
+            try out.appendSlice(arena, v);
+        },
+        .ends_with => |v| {
+            try out.appendSlice(arena, " ends_with ");
+            try out.appendSlice(arena, v);
+        },
+        .is_empty => |b| {
+            try out.appendSlice(arena, if (b) " is_empty" else " !is_empty");
+        },
     }
     return out.items;
 }
@@ -158,6 +169,10 @@ fn renderMermaid(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allo
         }
         if (node.cache) {
             try out.appendSlice(arena, if (has_meta) " · cache" else "<br/>cache");
+            has_meta = true;
+        }
+        if (node.on_error == .fallback) {
+            try out.appendSlice(arena, if (has_meta) " · fallback" else "<br/>fallback");
             has_meta = true;
         }
         for (wf.outputs) |out_spec| {
@@ -237,6 +252,7 @@ fn renderDot(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allocato
         if (node.retry.max_attempts > 1) try out.print(arena, "\\nretry:{d}x", .{node.retry.max_attempts});
         if (node.timeout_ms) |tms| try out.print(arena, "\\ntimeout:{d}ms", .{tms});
         if (node.cache) try out.appendSlice(arena, "\\ncache");
+        if (node.on_error == .fallback) try out.appendSlice(arena, "\\nfallback");
         for (wf.outputs) |out_spec| {
             if (std.mem.eql(u8, out_spec.node, node.id)) {
                 try out.appendSlice(arena, "\\nout:");
@@ -320,6 +336,7 @@ fn renderJson(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allocat
         when: ?JsonWhen = null,
         timeout_ms: ?u64 = null,
         retry: JsonRetry,
+        on_error: []const u8 = "fail",
         cache: bool = false,
     };
     const JsonEdge = struct {
@@ -392,6 +409,7 @@ fn renderJson(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allocat
                 .backoff_ms = node.retry.backoff_ms,
                 .max_backoff_ms = node.retry.max_backoff_ms,
             },
+            .on_error = @tagName(node.on_error),
             .cache = node.cache,
         };
 
@@ -504,6 +522,35 @@ test "renders Mermaid, Graphviz DOT, and JSON DAG exports with policies, when la
             .source = .{ .node = "scorer" },
             .pointer = "/0/score",
             .op = .{ .gte = 0.75 },
+        }),
+    );
+    try testing.expectEqualStrings(
+        "reply starts_with OK:",
+        try formatWhenSummary(a, .{
+            .source = .{ .node = "reply" },
+            .op = .{ .starts_with = "OK:" },
+        }),
+    );
+    try testing.expectEqualStrings(
+        "reply ends_with .json",
+        try formatWhenSummary(a, .{
+            .source = .{ .node = "reply" },
+            .op = .{ .ends_with = ".json" },
+        }),
+    );
+    try testing.expectEqualStrings(
+        "items/list is_empty",
+        try formatWhenSummary(a, .{
+            .source = .{ .node = "items" },
+            .pointer = "/list",
+            .op = .{ .is_empty = true },
+        }),
+    );
+    try testing.expectEqualStrings(
+        "inputs.query !is_empty",
+        try formatWhenSummary(a, .{
+            .source = .{ .input = "query" },
+            .op = .{ .is_empty = false },
         }),
     );
 }

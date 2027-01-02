@@ -374,6 +374,7 @@ pub export fn dagobert_validate(
         execution: []const u8,
         timeout_ms: ?u64 = null,
         max_attempts: u32 = 1,
+        on_error: []const u8 = "fail",
         join: []const u8 = "all",
         has_when: bool = false,
         cache: bool = false,
@@ -387,6 +388,7 @@ pub export fn dagobert_validate(
             .execution = if (isPortableBuiltin(n.type)) "local" else "worker",
             .timeout_ms = n.timeout_ms,
             .max_attempts = n.retry.max_attempts,
+            .on_error = @tagName(n.on_error),
             .join = @tagName(n.join),
             .has_when = n.when != null,
             .cache = n.cache,
@@ -942,6 +944,7 @@ pub export fn dagobert_session_step(handle: u32) u32 {
             const start_us = sess.clock_us;
             const dur_us: u64 = 5;
             sess.clock_us += dur_us;
+            sess.scheduler.noteElapsedMs(a, sess.clock_us / 1000) catch return failJson("out of memory");
             const outcome = evalPortable(a, job.node.type, .{
                 .node_id = job.node.id,
                 .with = job.node.with,
@@ -951,8 +954,18 @@ pub export fn dagobert_session_step(handle: u32) u32 {
             switch (sess.scheduler.completeOutcome(a, job.index, outcome) catch return failJson("out of memory")) {
                 .finished => |res| {
                     if (sess.trace) |*tr| {
-                        const status_str = if (res.status == .succeeded) "succeeded" else "failed";
-                        const reason_opt = if (res.status == .succeeded) null else res.@"error";
+                        const status_str = if (res.fallback_used)
+                            "fallback"
+                        else if (res.status == .succeeded)
+                            "succeeded"
+                        else
+                            "failed";
+                        const reason_opt = if (res.fallback_used)
+                            res.@"error"
+                        else if (res.status == .succeeded)
+                            null
+                        else
+                            res.@"error";
                         tr.recordNodeAttempt(
                             a,
                             job.index,
@@ -966,7 +979,7 @@ pub export fn dagobert_session_step(handle: u32) u32 {
                             res.usage,
                         ) catch return failJson("out of memory");
                     }
-                    if (res.status == .succeeded) {
+                    if (res.status == .succeeded and !res.fallback_used) {
                         if (computed_cache_key) |key| {
                             sess.cache.?.put(.{
                                 .key = key,
@@ -992,14 +1005,14 @@ pub export fn dagobert_session_step(handle: u32) u32 {
                             r.reason,
                             outcome.usage,
                         ) catch return failJson("out of memory");
-                        sess.pending_backoffs[r.index] = .{
-                            .active = true,
-                            .attempt = job.attempt,
-                            .delay_ms = r.delay_ms,
-                            .start_us = sess.clock_us,
-                            .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
-                        };
                     }
+                    sess.pending_backoffs[r.index] = .{
+                        .active = true,
+                        .attempt = job.attempt,
+                        .delay_ms = r.delay_ms,
+                        .start_us = sess.clock_us,
+                        .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
+                    };
                     scheduled_retries.append(sa, r) catch return failJson("out of memory");
                 },
             }
@@ -1063,6 +1076,7 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
     const dur_us: u64 = if (payload.duration_ms > 0) payload.duration_ms * 1000 else 1000;
     const end_us = start_us + dur_us;
     if (end_us > sess.clock_us) sess.clock_us = end_us;
+    sess.scheduler.noteElapsedMs(a, sess.clock_us / 1000) catch return failJson("out of memory");
 
     const completion = sess.scheduler.completeOutcome(a, index, .{
         .output = payload.output,
@@ -1073,13 +1087,20 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
     switch (completion) {
         .finished => |completed| {
             if (sess.trace) |*tr| {
-                const status_str = if (completed.status == .succeeded)
+                const status_str = if (completed.fallback_used)
+                    "fallback"
+                else if (completed.status == .succeeded)
                     "succeeded"
                 else if (sess.scheduler.canceled)
                     "canceled"
                 else
                     "failed";
-                const reason_opt = if (completed.status == .succeeded) null else completed.@"error";
+                const reason_opt = if (completed.fallback_used)
+                    completed.@"error"
+                else if (completed.status == .succeeded)
+                    null
+                else
+                    completed.@"error";
                 tr.recordNodeAttempt(
                     a,
                     index,
@@ -1093,7 +1114,7 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
                     completed.usage,
                 ) catch return failJson("out of memory");
             }
-            if (completed.status == .succeeded and sess.wf.nodes[index].cache) {
+            if (completed.status == .succeeded and !completed.fallback_used and sess.wf.nodes[index].cache) {
                 if (sess.cache) |*cache_store| {
                     if (sess.active_cache_keys[index]) |key| {
                         cache_store.put(.{
@@ -1120,14 +1141,14 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
                     r.reason,
                     payload.usage,
                 ) catch return failJson("out of memory");
-                sess.pending_backoffs[r.index] = .{
-                    .active = true,
-                    .attempt = attempt,
-                    .delay_ms = r.delay_ms,
-                    .start_us = sess.clock_us,
-                    .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
-                };
             }
+            sess.pending_backoffs[r.index] = .{
+                .active = true,
+                .attempt = attempt,
+                .delay_ms = r.delay_ms,
+                .start_us = sess.clock_us,
+                .reason = a.dupe(u8, r.reason) catch return failJson("out of memory"),
+            };
         },
     }
 
@@ -1197,30 +1218,35 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
 pub export fn dagobert_session_wake_retry(handle: u32, index: u32) u32 {
     const sess = sessions.get(handle) orelse return failJson("unknown session handle");
     const a = sess.arena.allocator();
+    const idx: usize = index;
+    var had_backoff = false;
+    var pb: PendingBackoff = .{};
+    if (idx < sess.pending_backoffs.len and sess.pending_backoffs[idx].active) {
+        pb = sess.pending_backoffs[idx];
+        sess.pending_backoffs[idx].active = false;
+        had_backoff = true;
+        const backoff_dur_us: u64 = if (pb.delay_ms > 0) pb.delay_ms * 1000 else 1;
+        const end_us = pb.start_us + backoff_dur_us;
+        if (end_us > sess.clock_us) sess.clock_us = end_us;
+        sess.scheduler.noteElapsedMs(a, sess.clock_us / 1000) catch return failJson("out of memory");
+    }
     const released = sess.scheduler.releaseRetry(a, index) catch {
         return failJson("out of memory");
     };
-    if (released) {
+    if (had_backoff) {
         if (sess.trace) |*tr| {
-            const idx: usize = index;
-            if (idx < sess.pending_backoffs.len and sess.pending_backoffs[idx].active) {
-                const pb = sess.pending_backoffs[idx];
-                sess.pending_backoffs[idx].active = false;
-                const backoff_dur_us: u64 = if (pb.delay_ms > 0) pb.delay_ms * 1000 else 1;
-                const end_us = pb.start_us + backoff_dur_us;
-                if (end_us > sess.clock_us) sess.clock_us = end_us;
-                tr.recordRetryBackoff(
-                    a,
-                    idx,
-                    sess.wf.nodes[idx].id,
-                    sess.wf.nodes[idx].type,
-                    pb.attempt,
-                    pb.delay_ms,
-                    pb.start_us,
-                    backoff_dur_us,
-                    pb.reason,
-                ) catch return failJson("out of memory");
-            }
+            const backoff_dur_us: u64 = if (pb.delay_ms > 0) pb.delay_ms * 1000 else 1;
+            tr.recordRetryBackoff(
+                a,
+                idx,
+                sess.wf.nodes[idx].id,
+                sess.wf.nodes[idx].type,
+                pb.attempt,
+                pb.delay_ms,
+                pb.start_us,
+                backoff_dur_us,
+                pb.reason,
+            ) catch return failJson("out of memory");
         }
     }
     var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
@@ -1228,7 +1254,68 @@ pub export fn dagobert_session_wake_retry(handle: u32, index: u32) u32 {
     return okJson(scratch.allocator(), .{
         .ok = true,
         .released = released,
+        .budget_exceeded = sess.scheduler.budget_exceeded,
         .done = sess.scheduler.isDone(),
+    });
+}
+
+/// Advances monotonic elapsed run time (milliseconds) and aborts in-flight
+/// worker nodes if `budget.max_duration_ms` is exceeded.
+pub export fn dagobert_session_note_elapsed(handle: u32, elapsed_ms: u32) u32 {
+    const sess = sessions.get(handle) orelse return failJson("unknown session handle");
+    const a = sess.arena.allocator();
+
+    const target_us: u64 = @as(u64, elapsed_ms) * 1000;
+    if (target_us > sess.clock_us) sess.clock_us = target_us;
+    sess.scheduler.noteElapsedMs(a, sess.clock_us / 1000) catch return failJson("out of memory");
+
+    var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var cancel_ids: []const []const u8 = &.{};
+    if (sess.scheduler.budget_exceeded != null and sess.scheduler.running > 0) {
+        const active = sess.scheduler.activeIndices(sa) catch return failJson("out of memory");
+        const ids = sa.alloc([]const u8, active.len) catch return failJson("out of memory");
+        for (active, ids) |idx, *id| {
+            id.* = std.fmt.allocPrint(sa, "{d}-{d}", .{ sess.id, idx }) catch return failJson("out of memory");
+            if (sess.trace) |*tr| {
+                const act_start = sess.dispatch_start_us[idx];
+                const act_dur = @max(1, sess.clock_us -| act_start);
+                if (act_start + act_dur > sess.clock_us) sess.clock_us = act_start + act_dur;
+                const act_attempt: u32 = if (sess.dispatch_attempt[idx] > 0) sess.dispatch_attempt[idx] else 1;
+                tr.recordNodeAttempt(
+                    a,
+                    idx,
+                    sess.wf.nodes[idx].id,
+                    sess.wf.nodes[idx].type,
+                    act_attempt,
+                    act_start,
+                    act_dur,
+                    "canceled",
+                    "canceled",
+                    .{},
+                ) catch return failJson("out of memory");
+            }
+        }
+        sess.scheduler.abortInFlightTasks();
+        cancel_ids = ids;
+    }
+
+    var skipped_nodes: std.ArrayList(Scheduler.SkipEvent) = .empty;
+    while (sess.scheduler.takeSkipped()) |sk| {
+        if (sess.trace) |*tr| {
+            tr.recordSkip(a, sk.index, sk.node, sess.wf.nodes[sk.index].type, sess.clock_us, sk.reason) catch return failJson("out of memory");
+        }
+        skipped_nodes.append(sa, sk) catch return failJson("out of memory");
+    }
+
+    return okJson(sa, .{
+        .ok = true,
+        .budget_exceeded = sess.scheduler.budget_exceeded,
+        .cancel_ids = cancel_ids,
+        .skipped_nodes = skipped_nodes.items,
+        .done = sess.scheduler.isDone(),
+        .running = sess.scheduler.running,
     });
 }
 
@@ -1388,6 +1475,7 @@ pub export fn dagobert_session_report(handle: u32) u32 {
         .skipped = report.skipped,
         .condition_skipped = report.condition_skipped,
         .cached = report.cached,
+        .fallbacks_used = report.fallbacks_used,
         .canceled = report.canceled,
         .budget_exceeded = report.budget_exceeded,
         .total_input_tokens = report.total_input_tokens,
@@ -2600,4 +2688,95 @@ test "dagobert_eval reports malformed YAML, invalid UTF-8, bad options, and miss
     );
     const err4 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
     try testing.expect(std.mem.indexOf(u8, err4.object.get("error").?.string, "format") != null);
+}
+
+test "WASM session supports on_error fallback without poisoning cache and enforces budget.max_duration_ms" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-resilient
+        \\budget:
+        \\  max_duration_ms: 500
+        \\nodes:
+        \\  - id: remote_fetch
+        \\    type: http
+        \\    cache: true
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback:
+        \\        status: degraded
+        \\    with:
+        \\      url: https://example.com/api
+        \\  - id: check_guard
+        \\    type: guard
+        \\    depends_on: [remote_fetch]
+        \\    cache: true
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: "guard-fallback"
+        \\    with:
+        \\      from: remote_fetch
+        \\      contains: "live"
+        \\  - id: final
+        \\    type: template
+        \\    depends_on: [check_guard]
+        \\    with:
+        \\      template: "FINAL={{check_guard}}"
+        \\outputs:
+        \\  result: final
+    ;
+
+    const caps = "[\"http\"]";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, caps.ptr, caps.len));
+    const val = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(@as(i64, 500), val.object.get("budget").?.object.get("max_duration_ms").?.integer);
+    try testing.expectEqualStrings("fallback", val.object.get("nodes").?.array.items[0].object.get("on_error").?.string);
+    try testing.expectEqualStrings("fail", val.object.get("nodes").?.array.items[2].object.get("on_error").?.string);
+
+    const opts = "{\"capabilities\":[\"http\"],\"cache\":true,\"trace\":true}";
+    const handle = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(handle != 0);
+    defer dagobert_session_free(handle);
+
+    // Step 1 dispatches `remote_fetch`
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const s1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const req_id = s1.object.get("dispatch").?.array.items[0].object.get("id").?.string;
+
+    // Complete `remote_fetch` with failure within 100ms -> triggers fallback!
+    const fail_msg = try std.fmt.allocPrint(a, "{{\"type\":\"result\",\"id\":\"{s}\",\"failure\":\"timeout\",\"duration_ms\":100}}", .{req_id});
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(handle, fail_msg.ptr, fail_msg.len));
+    const c1 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqualStrings("succeeded", c1.object.get("result").?.object.get("status").?.string);
+    try testing.expect(c1.object.get("result").?.object.get("fallback_used").?.bool);
+
+    // Step 2 runs local `check_guard` (fails "contains: live" -> triggers fallback) and `final`!
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(handle));
+    const s2 = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(s2.object.get("done").?.bool);
+
+    // Neither fallback node poisoned the cache!
+    try testing.expectEqual(@as(u32, 1), dagobert_session_cache(handle));
+    const cache_out = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(@as(usize, 0), cache_out.object.get("entries").?.array.items.len);
+
+    // Final report shows fallbacks_used = 2 and output "FINAL=guard-fallback"
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(handle));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqual(@as(i64, 2), rep.object.get("fallbacks_used").?.integer);
+    try testing.expectEqualStrings("FINAL=guard-fallback", rep.object.get("outputs").?.object.get("result").?.string);
+
+    // Now test dagobert_session_note_elapsed exceeding max_duration_ms (500ms) while worker task is in-flight!
+    const h2 = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(h2 != 0);
+    defer dagobert_session_free(h2);
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h2));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_note_elapsed(h2, 505));
+    const elapsed_res = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(elapsed_res.object.get("done").?.bool);
+    try testing.expectEqual(@as(usize, 1), elapsed_res.object.get("cancel_ids").?.array.items.len);
+    try testing.expect(std.mem.indexOf(u8, elapsed_res.object.get("budget_exceeded").?.string, "max_duration_ms budget exceeded") != null);
 }

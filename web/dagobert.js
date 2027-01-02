@@ -281,10 +281,16 @@ export class Dagobert {
 
     const inFlightTransports = new Map();
     const retryTimers = new Set();
+    let deadlineTimer = null;
+    const runStartMs = performance.now();
     let aborted = false;
     let budgetExceededEmitted = false;
 
     const clearRetryTimers = () => {
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
       for (const t of retryTimers) clearTimeout(t);
       retryTimers.clear();
     };
@@ -352,6 +358,7 @@ export class Dagobert {
             skipped: report.skipped,
             conditionSkipped: report.condition_skipped ?? 0,
             cached: report.cached ?? 0,
+            fallbacksUsed: report.fallbacks_used ?? 0,
             canceled: report.canceled,
             budgetExceeded: report.budget_exceeded ?? null,
             totalInputTokens: report.total_input_tokens,
@@ -435,6 +442,9 @@ export class Dagobert {
               cleanupAbort();
               reject(new DagobertError(wokePayload?.error ?? "Failed to wake retry timer"));
               return;
+            }
+            if (wokePayload.budget_exceeded) {
+              maybeEmitBudgetExceeded(wokePayload.budget_exceeded);
             }
             pump();
           }, delayMs);
@@ -614,6 +624,43 @@ export class Dagobert {
           }
           pump();
         };
+
+        const maxDurationMs = created.budget?.max_duration_ms;
+        if (
+          typeof maxDurationMs === "number" &&
+          maxDurationMs > 0 &&
+          typeof this.#exports.dagobert_session_note_elapsed === "function"
+        ) {
+          deadlineTimer = setTimeout(() => {
+            deadlineTimer = null;
+            if (settled || aborted) return;
+            const elapsed = Math.min(
+              0xffffffff,
+              Math.max(maxDurationMs + 1, Math.round(performance.now() - runStartMs)),
+            );
+            const ok = this.#exports.dagobert_session_note_elapsed(handle, elapsed >>> 0);
+            const payload = this.#readOutputJson();
+            if (!ok || !payload?.ok) return;
+            if (payload.cancel_ids?.length > 0) {
+              cancelInFlightIds(payload.cancel_ids);
+            }
+            if (payload.skipped_nodes?.length > 0 && emit) {
+              for (const sk of payload.skipped_nodes) {
+                emit({
+                  type: "node_skipped",
+                  node: sk.node,
+                  reason: sk.reason,
+                });
+              }
+            }
+            if (payload.budget_exceeded) {
+              maybeEmitBudgetExceeded(payload.budget_exceeded);
+            }
+            if (payload.done) {
+              finishRun();
+            }
+          }, maxDurationMs + 1);
+        }
 
         pump();
       });

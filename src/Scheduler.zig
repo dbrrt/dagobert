@@ -28,8 +28,9 @@ pub const Result = struct {
     usage: Executor.Usage = .{},
     attempts: u32 = 0,
     cached: bool = false,
+    fallback_used: bool = false,
 
-    /// Omits empty output, error, usage, single-attempt count, and false cached fields.
+    /// Omits empty output, error, usage, single-attempt count, and false cached/fallback_used fields.
     pub fn jsonStringify(r: Result, jw: anytype) !void {
         try jw.beginObject();
         try jw.objectField("node");
@@ -54,6 +55,10 @@ pub const Result = struct {
         }
         if (r.cached) {
             try jw.objectField("cached");
+            try jw.write(true);
+        }
+        if (r.fallback_used) {
+            try jw.objectField("fallback_used");
             try jw.write(true);
         }
         try jw.endObject();
@@ -88,6 +93,7 @@ pub const Report = struct {
     skipped: usize = 0,
     condition_skipped: usize = 0,
     cached: usize = 0,
+    fallbacks_used: usize = 0,
     canceled: bool = false,
     budget_exceeded: ?[]const u8 = null,
     total_input_tokens: u64 = 0,
@@ -145,6 +151,7 @@ pending_retries: usize = 0,
 canceled: bool = false,
 spent_input_tokens: u64 = 0,
 spent_output_tokens: u64 = 0,
+elapsed_ms: u64 = 0,
 budget_exceeded: ?[]const u8 = null,
 
 pub fn init(
@@ -254,6 +261,7 @@ pub fn resumeFrom(
                 .node = s.wf.nodes[idx].id,
                 .status = .succeeded,
                 .output = try toUtf8(arena, entry.output),
+                .@"error" = if (entry.fallback_used) try toUtf8(arena, entry.@"error") else "",
                 .usage = .{
                     .model = try toUtf8(arena, entry.usage.model),
                     .input_tokens = entry.usage.input_tokens,
@@ -261,6 +269,7 @@ pub fn resumeFrom(
                 },
                 .attempts = if (entry.cached) 0 else if (entry.attempts > 0) entry.attempts else 1,
                 .cached = entry.cached,
+                .fallback_used = entry.fallback_used,
             };
         }
     }
@@ -444,6 +453,24 @@ pub fn completeOutcome(
             } };
         }
         if (!s.canceled and s.budget_exceeded == null) {
+            switch (s.wf.nodes[index].on_error) {
+                .fail => {},
+                .fallback => |fb_raw| {
+                    const fb_output = try toUtf8(arena, fb_raw);
+                    const recovered: Result = .{
+                        .node = node_id,
+                        .status = .succeeded,
+                        .output = fb_output,
+                        .@"error" = reason,
+                        .usage = usage,
+                        .attempts = attempt,
+                        .fallback_used = true,
+                    };
+                    s.results[index] = recovered;
+                    try s.notifyDependents(arena, index);
+                    return .{ .finished = recovered };
+                },
+            }
             try s.notifyDependents(arena, index);
         }
         return .{ .finished = result };
@@ -588,6 +615,12 @@ pub fn isDone(s: *const Scheduler) bool {
     return s.pending_retries == 0 and s.next_ready >= s.ready.items.len;
 }
 
+/// Updates monotonic workflow elapsed milliseconds and checks `budget.max_duration_ms`.
+pub fn noteElapsedMs(s: *Scheduler, arena: Allocator, elapsed_ms: u64) Allocator.Error!void {
+    if (elapsed_ms > s.elapsed_ms) s.elapsed_ms = elapsed_ms;
+    try s.checkBudget(arena);
+}
+
 fn checkBudget(s: *Scheduler, arena: Allocator) Allocator.Error!void {
     if (s.budget_exceeded != null) return;
     const b = s.wf.budget orelse return;
@@ -619,6 +652,17 @@ fn checkBudget(s: *Scheduler, arena: Allocator) Allocator.Error!void {
                     arena,
                     "max_total_tokens budget exceeded ({d} > {d})",
                     .{ total, limit },
+                );
+            }
+        }
+    }
+    if (s.budget_exceeded == null) {
+        if (b.max_duration_ms) |limit| {
+            if (s.elapsed_ms > limit) {
+                s.budget_exceeded = try std.fmt.allocPrint(
+                    arena,
+                    "max_duration_ms budget exceeded ({d}ms > {d}ms)",
+                    .{ s.elapsed_ms, limit },
                 );
             }
         }
@@ -656,6 +700,7 @@ pub fn finish(s: *const Scheduler, arena: Allocator) Allocator.Error!Report {
         switch (out.status) {
             .succeeded => {
                 if (out.cached) report.cached += 1;
+                if (out.fallback_used) report.fallbacks_used += 1;
             },
             .failed => report.failed += 1,
             .skipped => {
@@ -863,9 +908,12 @@ pub fn evalPredicateValue(
 
         return switch (op) {
             .exists => |want| (if (maybe_val) |v| v != .null else false) == want,
+            .is_empty => |want| isJsonValueEmpty(maybe_val) == want,
             .equals => |want| if (maybe_val) |v| (if (v == .null) false else std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else false,
             .not_equals => |want| if (maybe_val) |v| (if (v == .null) true else !std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else true,
             .contains => |needle| if (maybe_val) |v| try jsonValueContainsScalar(arena, v, needle) else false,
+            .starts_with => |prefix| if (maybe_val) |v| (if (v == .null) false else std.mem.startsWith(u8, try jsonValueToScalar(arena, v), prefix)) else false,
+            .ends_with => |suffix| if (maybe_val) |v| (if (v == .null) false else std.mem.endsWith(u8, try jsonValueToScalar(arena, v), suffix)) else false,
             .in => |candidates| if (maybe_val) |v| blk: {
                 if (v == .null) break :blk false;
                 const actual = try jsonValueToScalar(arena, v);
@@ -880,6 +928,7 @@ pub fn evalPredicateValue(
 
     return switch (op) {
         .exists => |want| (target_present and raw_text.len > 0) == want,
+        .is_empty => |want| isRawValueEmpty(arena, target_present, raw_text) == want,
         .equals => |want| target_present and std.mem.eql(u8, raw_text, want),
         .not_equals => |want| !target_present or !std.mem.eql(u8, raw_text, want),
         .contains => |needle| if (!target_present) false else blk: {
@@ -888,12 +937,34 @@ pub fn evalPredicateValue(
             } else |_| {}
             break :blk std.mem.indexOf(u8, raw_text, needle) != null;
         },
+        .starts_with => |prefix| target_present and std.mem.startsWith(u8, raw_text, prefix),
+        .ends_with => |suffix| target_present and std.mem.endsWith(u8, raw_text, suffix),
         .in => |candidates| target_present and sliceContainsStr(candidates, raw_text),
         .gt => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num > bound else false) else false,
         .gte => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num >= bound else false) else false,
         .lt => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num < bound else false) else false,
         .lte => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num <= bound else false) else false,
     };
+}
+
+fn isJsonValueEmpty(maybe_val: ?std.json.Value) bool {
+    const v = maybe_val orelse return true;
+    return switch (v) {
+        .null => true,
+        .string => |s| s.len == 0,
+        .array => |arr| arr.items.len == 0,
+        .object => |obj| obj.count() == 0,
+        .bool, .integer, .float, .number_string => false,
+    };
+}
+
+fn isRawValueEmpty(arena: Allocator, target_present: bool, raw_text: []const u8) bool {
+    if (!target_present or raw_text.len == 0) return true;
+    if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw_text, .{})) |parsed| {
+        return isJsonValueEmpty(parsed);
+    } else |_| {
+        return false;
+    }
 }
 
 fn parseFiniteText(raw_text: []const u8) ?f64 {
@@ -1055,7 +1126,8 @@ fn parseResultObject(
             std.mem.eql(u8, key, "error") or
             std.mem.eql(u8, key, "usage") or
             std.mem.eql(u8, key, "attempts") or
-            std.mem.eql(u8, key, "cached");
+            std.mem.eql(u8, key, "cached") or
+            std.mem.eql(u8, key, "fallback_used");
         if (!known) {
             diag.* = try std.fmt.allocPrint(arena, "checkpoint entry has unknown field \"{s}\"", .{key});
             return error.InvalidCheckpoint;
@@ -1117,6 +1189,13 @@ fn parseResultObject(
             return error.InvalidCheckpoint;
         }
         res.cached = v.bool;
+    }
+    if (obj.get("fallback_used")) |v| {
+        if (v != .bool) {
+            diag.* = "checkpoint \"fallback_used\" must be a boolean";
+            return error.InvalidCheckpoint;
+        }
+        res.fallback_used = v.bool;
     }
     return res;
 }
@@ -1741,4 +1820,122 @@ test "enforces workflow token budget sans-I/O, exempts cache hits, and trips upf
     try testing.expect(!resumed_rep.succeeded());
     try testing.expectEqual(@as(usize, 2), resumed_rep.skipped);
     try testing.expect(std.mem.indexOf(u8, resumed_rep.budget_exceeded.?, "115 > 100") != null);
+}
+
+test "evalPredicateValue evaluates starts_with, ends_with, and is_empty across scalars, JSON containers, and missing pointers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Raw scalars
+    try testing.expect(try evalPredicateValue(a, true, "OK:done", null, .{ .starts_with = "OK:" }));
+    try testing.expect(!try evalPredicateValue(a, true, "ERR:fail", null, .{ .starts_with = "OK:" }));
+    try testing.expect(try evalPredicateValue(a, true, "file.json", null, .{ .ends_with = ".json" }));
+    try testing.expect(!try evalPredicateValue(a, false, "OK:done", null, .{ .starts_with = "OK:" }));
+    try testing.expect(try evalPredicateValue(a, false, "", null, .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, "", null, .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, "\"\"", null, .{ .is_empty = true }));
+    try testing.expect(!try evalPredicateValue(a, true, "   ", null, .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, "[]", null, .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, "{}", null, .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, "null", null, .{ .is_empty = true }));
+    try testing.expect(!try evalPredicateValue(a, true, "[1]", null, .{ .is_empty = true }));
+    try testing.expect(!try evalPredicateValue(a, true, "false", null, .{ .is_empty = true }));
+    try testing.expect(!try evalPredicateValue(a, true, "0", null, .{ .is_empty = true }));
+
+    // JSON pointers
+    const doc = "{\"msg\":\"ALERT:high\",\"arr\":[],\"obj\":{},\"full\":{\"k\":1},\"nil\":null,\"num\":42}";
+    try testing.expect(try evalPredicateValue(a, true, doc, "/msg", .{ .starts_with = "ALERT:" }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/msg", .{ .ends_with = ":high" }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/arr", .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/obj", .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/nil", .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/missing", .{ .is_empty = true }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/full", .{ .is_empty = false }));
+    try testing.expect(try evalPredicateValue(a, true, doc, "/num", .{ .is_empty = false }));
+}
+
+test "on_error fallback recovers after retries exhaust, round-trips checkpoints, and suppresses recovery on cancel or max_duration_ms budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf: workflow.Workflow = .{
+        .name = "fallback-dag",
+        .budget = .{ .max_duration_ms = 500 },
+        .nodes = &.{
+            .{
+                .id = "fetch",
+                .type = "http",
+                .retry = .{ .max_attempts = 2, .backoff_ms = 10 },
+                .on_error = .{ .fallback = "{\"degraded\":true}" },
+            },
+            .{
+                .id = "consume",
+                .type = "template",
+                .depends_on = &.{"fetch"},
+            },
+        },
+        .outputs = &.{
+            .{ .name = "out", .node = "consume" },
+        },
+    };
+    const graph = try makeGraph(a, wf);
+    var sched = try Scheduler.init(a, wf, graph, 2);
+
+    // Attempt 1 fails -> schedules retry (does NOT trigger fallback early!)
+    const j1 = (try sched.next(a)).?;
+    const c1 = try sched.completeOutcome(a, j1.index, .{ .failure = "503 unavailable" });
+    try testing.expect(c1 == .retry);
+    try testing.expect(try sched.releaseRetry(a, j1.index));
+
+    // Attempt 2 exhausts retry -> triggers on_error: fallback!
+    const j2 = (try sched.next(a)).?;
+    try sched.noteElapsedMs(a, 120);
+    const c2 = try sched.completeOutcome(a, j2.index, .{
+        .failure = "503 still down",
+        .usage = .{ .input_tokens = 12, .output_tokens = 4 },
+    });
+    try testing.expect(c2 == .finished);
+    try testing.expectEqual(Status.succeeded, c2.finished.status);
+    try testing.expect(c2.finished.fallback_used);
+    try testing.expectEqualStrings("{\"degraded\":true}", c2.finished.output);
+    try testing.expectEqualStrings("503 still down", c2.finished.@"error");
+    try testing.expectEqual(@as(u32, 2), c2.finished.attempts);
+
+    // Checkpoint round-trip preserves fallback_used and resumeFrom counts fallbacks_used!
+    const cp = try sched.checkpoint(a);
+    const cp_json = try std.json.Stringify.valueAlloc(a, cp, .{});
+    try testing.expect(std.mem.indexOf(u8, cp_json, "\"fallback_used\":true") != null);
+    var diag: []const u8 = "";
+    const parsed_cp = try parseCheckpoint(a, cp_json, &diag);
+    try testing.expectEqual(@as(usize, 1), parsed_cp.len);
+    try testing.expect(parsed_cp[0].fallback_used);
+
+    var resumed = try Scheduler.init(a, wf, graph, 2);
+    try resumed.resumeFrom(a, parsed_cp, &diag);
+    const r_consume = (try resumed.next(a)).?;
+    try testing.expectEqualStrings("consume", r_consume.node.id);
+    try testing.expectEqualStrings("{\"degraded\":true}", r_consume.inputs[0].output);
+    _ = try resumed.complete(a, r_consume.index, .{ .output = "handled-degraded" });
+    const resumed_rep = try resumed.finish(a);
+    try testing.expect(resumed_rep.succeeded());
+    try testing.expectEqual(@as(usize, 1), resumed_rep.fallbacks_used);
+    try testing.expectEqualStrings("handled-degraded", resumed_rep.outputs[0].value);
+
+    // Wave 497: once max_duration_ms trips budget_exceeded, on_error: fallback does NOT mask failure!
+    var over_sched = try Scheduler.init(a, wf, graph, 2);
+    const oj = (try over_sched.next(a)).?;
+    try over_sched.noteElapsedMs(a, 600);
+    try testing.expect(over_sched.budget_exceeded != null);
+    try testing.expect(std.mem.indexOf(u8, over_sched.budget_exceeded.?, "max_duration_ms budget exceeded (600ms > 500ms)") != null);
+    const oc = try over_sched.completeOutcome(a, oj.index, .{ .failure = "canceled" });
+    try testing.expect(oc == .finished);
+    try testing.expectEqual(Status.failed, oc.finished.status);
+    try testing.expect(!oc.finished.fallback_used);
+    const over_rep = try over_sched.finish(a);
+    try testing.expect(!over_rep.succeeded());
+    try testing.expectEqual(@as(usize, 0), over_rep.fallbacks_used);
+    try testing.expectEqual(@as(usize, 1), over_rep.failed);
+    try testing.expectEqual(@as(usize, 1), over_rep.skipped);
 }

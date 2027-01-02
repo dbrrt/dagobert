@@ -55,8 +55,11 @@ pub const WhenOp = union(enum) {
     equals: []const u8,
     not_equals: []const u8,
     contains: []const u8,
+    starts_with: []const u8,
+    ends_with: []const u8,
     in: []const []const u8,
     exists: bool,
+    is_empty: bool,
     gt: f64,
     gte: f64,
     lt: f64,
@@ -72,11 +75,12 @@ pub const WhenPredicate = struct {
     op: WhenOp,
 };
 
-/// Declarative workflow-wide token expenditure limits enforced sans-I/O by `Scheduler`.
+/// Declarative workflow-wide token and wall-clock expenditure limits enforced by `Scheduler`.
 pub const TokenBudget = struct {
     max_input_tokens: ?u64 = null,
     max_output_tokens: ?u64 = null,
     max_total_tokens: ?u64 = null,
+    max_duration_ms: ?u64 = null,
 
     pub fn jsonStringify(b: TokenBudget, jw: anytype) !void {
         try jw.beginObject();
@@ -90,6 +94,10 @@ pub const TokenBudget = struct {
         }
         if (b.max_total_tokens) |v| {
             try jw.objectField("max_total_tokens");
+            try jw.write(v);
+        }
+        if (b.max_duration_ms) |v| {
+            try jw.objectField("max_duration_ms");
             try jw.write(v);
         }
         try jw.endObject();
@@ -112,6 +120,12 @@ pub const RetryPolicy = struct {
     max_backoff_ms: ?u64 = null,
 };
 
+/// Declarative failure recovery policy applied after configured retries exhaust.
+pub const ErrorPolicy = union(enum) {
+    fail,
+    fallback: []const u8,
+};
+
 /// One unit of work. `type` selects the executor, which interprets `with`.
 pub const Node = struct {
     id: []const u8,
@@ -122,6 +136,7 @@ pub const Node = struct {
     cache: bool = false,
     timeout_ms: ?u64 = null,
     retry: RetryPolicy = .{},
+    on_error: ErrorPolicy = .fail,
     with: std.json.ObjectMap = .empty,
 };
 
@@ -617,6 +632,11 @@ const Decoder = struct {
                         result.retry = try d.retryPolicy(entry.node);
                     }
                 },
+                .on_error => {
+                    if (entry.node.value != .null) {
+                        result.on_error = try d.errorPolicy(entry.node);
+                    }
+                },
                 .with => {
                     _ = try d.mapping(entry.node, "with");
                     if (entry.node.value == .object) result.with = entry.node.value.object;
@@ -630,7 +650,23 @@ const Decoder = struct {
         if (source.data != .mapping) {
             return d.fail("line {d}: when must be a mapping", .{source.line});
         }
-        const Field = enum { node, input, pointer, equals, not_equals, contains, in, exists, gt, gte, lt, lte };
+        const Field = enum {
+            node,
+            input,
+            pointer,
+            equals,
+            not_equals,
+            contains,
+            starts_with,
+            ends_with,
+            in,
+            exists,
+            is_empty,
+            gt,
+            gte,
+            lt,
+            lte,
+        };
         var src_node: ?[]const u8 = null;
         var src_input: ?[]const u8 = null;
         var pointer: ?[]const u8 = null;
@@ -671,6 +707,14 @@ const Decoder = struct {
                     op = .{ .contains = try d.nonNullScalar(entry.node, "when.contains") };
                     op_count += 1;
                 },
+                .starts_with => {
+                    op = .{ .starts_with = try d.nonNullScalar(entry.node, "when.starts_with") };
+                    op_count += 1;
+                },
+                .ends_with => {
+                    op = .{ .ends_with = try d.nonNullScalar(entry.node, "when.ends_with") };
+                    op_count += 1;
+                },
                 .in => {
                     if (entry.node.data != .sequence or entry.node.data.sequence.len == 0) {
                         return d.fail("line {d}: when.in must be a non-empty list of scalars", .{entry.line});
@@ -687,6 +731,13 @@ const Decoder = struct {
                         return d.fail("line {d}: when.exists must be a boolean", .{entry.line});
                     }
                     op = .{ .exists = entry.node.value.bool };
+                    op_count += 1;
+                },
+                .is_empty => {
+                    if (entry.node.value != .bool) {
+                        return d.fail("line {d}: when.is_empty must be a boolean", .{entry.line});
+                    }
+                    op = .{ .is_empty = entry.node.value.bool };
                     op_count += 1;
                 },
                 .gt => {
@@ -719,7 +770,10 @@ const Decoder = struct {
             return d.fail("line {d}: when requires either \"node\" or \"input\"", .{source.line});
 
         if (op_count == 0) {
-            return d.fail("line {d}: when requires an operator (equals, not_equals, contains, in, exists, gt, gte, lt, or lte)", .{source.line});
+            return d.fail(
+                "line {d}: when requires an operator (equals, not_equals, contains, starts_with, ends_with, in, exists, is_empty, gt, gte, lt, or lte)",
+                .{source.line},
+            );
         }
         if (op_count > 1) {
             return d.fail("line {d}: when must specify only one operator", .{source.line});
@@ -816,6 +870,68 @@ const Decoder = struct {
         return policy;
     }
 
+    fn errorPolicy(d: Decoder, source: *const yaml.Node) Error!ErrorPolicy {
+        if (source.data == .scalar) {
+            if (std.mem.eql(u8, source.data.scalar, "fail")) return .fail;
+            if (std.mem.eql(u8, source.data.scalar, "fallback")) {
+                return d.fail("line {d}: on_error \"fallback\" requires a mapping with a \"fallback\" value", .{source.line});
+            }
+            return d.fail("line {d}: on_error must be \"fail\" or a mapping with policy \"fail\" or \"fallback\"", .{source.line});
+        }
+        if (source.data != .mapping) {
+            return d.fail("line {d}: on_error must be \"fail\" or a mapping", .{source.line});
+        }
+
+        const Field = enum { policy, fallback };
+        const PolicyKind = enum { fail, fallback };
+        var policy: ?PolicyKind = null;
+        var fallback_val: ?[]const u8 = null;
+
+        const entries = source.data.mapping;
+        for (entries, 0..) |entry, idx| {
+            for (entries[0..idx]) |prev| {
+                if (std.mem.eql(u8, prev.key, entry.key)) {
+                    return d.fail("line {d}: duplicate field \"{s}\" in on_error", .{ entry.line, entry.key });
+                }
+            }
+            switch (std.meta.stringToEnum(Field, entry.key) orelse
+                return d.unknownField(entry, "on_error")) {
+                .policy => {
+                    const p_str = try d.string(entry.node, "on_error.policy");
+                    policy = std.meta.stringToEnum(PolicyKind, p_str) orelse
+                        return d.fail("line {d}: on_error.policy must be \"fail\" or \"fallback\"", .{entry.node.line});
+                },
+                .fallback => {
+                    if (entry.node.value == .null) {
+                        return d.fail("line {d}: on_error.fallback must be non-null", .{entry.node.line});
+                    }
+                    fallback_val = if (entry.node.data == .scalar)
+                        entry.node.data.scalar
+                    else
+                        try std.json.Stringify.valueAlloc(d.arena, entry.node.value, .{});
+                },
+            }
+        }
+
+        const resolved_policy: PolicyKind = policy orelse if (fallback_val != null)
+            .fallback
+        else
+            return d.fail("line {d}: on_error mapping requires \"policy\" or \"fallback\"", .{source.line});
+
+        return switch (resolved_policy) {
+            .fail => {
+                if (fallback_val != null) {
+                    return d.fail("line {d}: on_error with policy \"fail\" cannot specify \"fallback\"", .{source.line});
+                }
+                return .fail;
+            },
+            .fallback => .{
+                .fallback = fallback_val orelse
+                    return d.fail("line {d}: on_error with policy \"fallback\" requires \"fallback\"", .{source.line}),
+            },
+        };
+    }
+
     fn tokenBudget(d: Decoder, source: *const yaml.Node) Error!TokenBudget {
         const entries = try d.mapping(source, "budget");
         var b: TokenBudget = .{};
@@ -830,11 +946,12 @@ const Decoder = struct {
                 .max_input_tokens => b.max_input_tokens = try d.positiveBudgetInt(entry.node, "budget.max_input_tokens"),
                 .max_output_tokens => b.max_output_tokens = try d.positiveBudgetInt(entry.node, "budget.max_output_tokens"),
                 .max_total_tokens => b.max_total_tokens = try d.positiveBudgetInt(entry.node, "budget.max_total_tokens"),
+                .max_duration_ms => b.max_duration_ms = try d.positiveU64(entry.node, "budget.max_duration_ms", 86_400_000),
             }
         }
-        if (b.max_input_tokens == null and b.max_output_tokens == null and b.max_total_tokens == null) {
+        if (b.max_input_tokens == null and b.max_output_tokens == null and b.max_total_tokens == null and b.max_duration_ms == null) {
             return d.fail(
-                "line {d}: budget must specify at least one of max_input_tokens, max_output_tokens, or max_total_tokens",
+                "line {d}: budget must specify at least one of max_input_tokens, max_output_tokens, max_total_tokens, or max_duration_ms",
                 .{source.line},
             );
         }
@@ -1187,4 +1304,130 @@ test "parses workflow budget and rejects empty, non-positive, unknown, and impos
         \\    type: llm
     , &diag));
     try testing.expect(std.mem.indexOf(u8, diag, "unknown field \"max_cost_usd\" in budget") != null);
+}
+
+test "parses and validates starts_with, ends_with, is_empty, on_error fallback, and budget.max_duration_ms" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try parse(a,
+        \\name: resilient-phase-q
+        \\budget:
+        \\  max_total_tokens: 4000
+        \\  max_duration_ms: 15000
+        \\inputs:
+        \\  prefix_check: { type: string, default: "ERR:" }
+        \\nodes:
+        \\  - id: primary
+        \\    type: http
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback:
+        \\        items: []
+        \\        degraded: true
+        \\  - id: secondary
+        \\    type: llm
+        \\    depends_on: [primary]
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: "offline-reply"
+        \\    when:
+        \\      node: primary
+        \\      pointer: /items
+        \\      is_empty: true
+        \\  - id: check_prefix
+        \\    type: template
+        \\    depends_on: [secondary]
+        \\    on_error: fail
+        \\    when:
+        \\      node: secondary
+        \\      starts_with: "offline"
+        \\  - id: check_suffix
+        \\    type: template
+        \\    depends_on: [secondary]
+        \\    when:
+        \\      node: secondary
+        \\      ends_with: "reply"
+    , &diag);
+
+    try testing.expectEqual(@as(u64, 15000), wf.budget.?.max_duration_ms.?);
+    try testing.expectEqual(@as(u64, 4000), wf.budget.?.max_total_tokens.?);
+    const budget_json = try std.json.Stringify.valueAlloc(a, wf.budget.?, .{});
+    try testing.expect(std.mem.indexOf(u8, budget_json, "\"max_duration_ms\":15000") != null);
+
+    switch (wf.nodes[0].on_error) {
+        .fail => return error.TestUnexpectedResult,
+        .fallback => |fb| {
+            const parsed_fb = try std.json.parseFromSliceLeaky(std.json.Value, a, fb, .{});
+            try testing.expect(parsed_fb.object.get("degraded").?.bool);
+            try testing.expectEqual(@as(usize, 0), parsed_fb.object.get("items").?.array.items.len);
+        },
+    }
+    switch (wf.nodes[1].on_error) {
+        .fail => return error.TestUnexpectedResult,
+        .fallback => |fb| try testing.expectEqualStrings("offline-reply", fb),
+    }
+    try testing.expect(wf.nodes[2].on_error == .fail);
+    try testing.expectEqual(true, wf.nodes[1].when.?.op.is_empty);
+    try testing.expectEqualStrings("offline", wf.nodes[2].when.?.op.starts_with);
+    try testing.expectEqualStrings("reply", wf.nodes[3].when.?.op.ends_with);
+
+    // max_duration_ms-only budget is valid
+    const dur_only = try parse(a,
+        \\name: dur-only
+        \\budget:
+        \\  max_duration_ms: 500
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+    , &diag);
+    try testing.expectEqual(@as(u64, 500), dur_only.budget.?.max_duration_ms.?);
+
+    // Reject max_duration_ms > 86_400_000
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: dur-too-high
+        \\budget:
+        \\  max_duration_ms: 90000000
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "86400000") != null);
+
+    // Reject is_empty non-boolean
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+        \\  - id: b
+        \\    type: template
+        \\    depends_on: [a]
+        \\    when:
+        \\      node: a
+        \\      is_empty: "yes"
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "when.is_empty must be a boolean") != null);
+
+    // Reject on_error: policy: fallback without fallback field
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\nodes:
+        \\  - id: a
+        \\    type: http
+        \\    on_error:
+        \\      policy: fallback
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "requires \"fallback\"") != null);
+
+    // Reject on_error: policy: fail with fallback field
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\nodes:
+        \\  - id: a
+        \\    type: http
+        \\    on_error:
+        \\      policy: fail
+        \\      fallback: "nope"
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "cannot specify \"fallback\"") != null);
 }

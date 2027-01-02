@@ -27,7 +27,9 @@ pub const Args = struct {
     skipped: ?usize = null,
     condition_skipped: ?usize = null,
     cached_nodes: ?usize = null,
+    fallbacks_used: ?usize = null,
     cached: ?bool = null,
+    fallback_used: ?bool = null,
     canceled: ?bool = null,
     budget_exceeded: ?[]const u8 = null,
 
@@ -87,8 +89,16 @@ pub const Args = struct {
             try jw.objectField("cached_nodes");
             try jw.write(v);
         }
+        if (a.fallbacks_used) |v| {
+            try jw.objectField("fallbacks_used");
+            try jw.write(v);
+        }
         if (a.cached) |v| {
             try jw.objectField("cached");
+            try jw.write(v);
+        }
+        if (a.fallback_used) |v| {
+            try jw.objectField("fallback_used");
             try jw.write(v);
         }
         if (a.canceled) |v| {
@@ -188,6 +198,7 @@ pub fn recordNodeAttempt(
             .type = try arena.dupe(u8, node_type),
             .attempt = attempt,
             .status = status,
+            .fallback_used = if (std.mem.eql(u8, status, "fallback")) true else null,
             .reason = if (reason) |r| try sanitizeText(arena, r) else null,
             .model = if (usage.model.len > 0) try sanitizeText(arena, usage.model) else null,
             .input_tokens = usage.input_tokens,
@@ -306,6 +317,7 @@ pub fn recordWorkflowSpan(
             .skipped = report.skipped,
             .condition_skipped = report.condition_skipped,
             .cached_nodes = if (report.cached > 0) report.cached else null,
+            .fallbacks_used = if (report.fallbacks_used > 0) report.fallbacks_used else null,
             .canceled = report.canceled,
             .budget_exceeded = if (report.budget_exceeded) |b| try sanitizeText(arena, b) else null,
         },

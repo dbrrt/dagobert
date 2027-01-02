@@ -10,6 +10,7 @@ export interface TokenBudget {
   max_input_tokens?: number;
   max_output_tokens?: number;
   max_total_tokens?: number;
+  max_duration_ms?: number;
 }
 
 export interface RetryPolicy {
@@ -26,6 +27,7 @@ export interface NodeResult {
   usage?: Usage;
   attempts?: number;
   cached?: boolean;
+  fallback_used?: boolean;
 }
 
 export type InputType = "string" | "integer" | "number" | "boolean" | "json";
@@ -74,7 +76,9 @@ export interface TraceEventArgs {
   skipped?: number;
   condition_skipped?: number;
   cached_nodes?: number;
+  fallbacks_used?: number;
   cached?: boolean;
+  fallback_used?: boolean;
   canceled?: boolean;
   budget_exceeded?: string;
 }
@@ -102,6 +106,7 @@ export interface Report {
   skipped: number;
   conditionSkipped: number;
   cached: number;
+  fallbacksUsed: number;
   canceled: boolean;
   budgetExceeded: string | null;
   totalInputTokens: number;
@@ -120,6 +125,7 @@ export interface NodeSummary {
   timeout_ms?: number | null;
   max_attempts?: number;
   retry?: RetryPolicy;
+  on_error?: "fail" | "fallback";
   join?: "all" | "any";
   has_when?: boolean;
   cache?: boolean;
@@ -223,6 +229,7 @@ export interface PlannedNode {
   cache_key?: string | null;
   timeout_ms?: number | null;
   max_attempts: number;
+  on_error?: "fail" | "fallback";
 }
 
 export interface ExecutionWave {

@@ -1122,6 +1122,9 @@ fn formatWhenOp(arena: Allocator, op: workflow.WhenOp) Allocator.Error![]const u
         .gte => |n| std.fmt.allocPrint(arena, ">= {d}", .{n}),
         .lt => |n| std.fmt.allocPrint(arena, "< {d}", .{n}),
         .lte => |n| std.fmt.allocPrint(arena, "<= {d}", .{n}),
+        .starts_with => |s| std.fmt.allocPrint(arena, "starts_with \"{s}\"", .{s}),
+        .ends_with => |s| std.fmt.allocPrint(arena, "ends_with \"{s}\"", .{s}),
+        .is_empty => |b| std.fmt.allocPrint(arena, "is_empty == {s}", .{if (b) "true" else "false"}),
     };
 }
 
@@ -1444,7 +1447,7 @@ const SuiteDecoder = struct {
         if (source.data != .mapping) {
             return d.fail("line {d}: output assertion for \"{s}\" must be a mapping", .{ source.line, output_name });
         }
-        const Field = enum { pointer, equals, not_equals, contains, in, exists, gt, gte, lt, lte };
+        const Field = enum { pointer, equals, not_equals, contains, starts_with, ends_with, is_empty, in, exists, gt, gte, lt, lte };
         var pointer: ?[]const u8 = null;
         var op: ?workflow.WhenOp = null;
         var op_count: usize = 0;
@@ -1474,6 +1477,21 @@ const SuiteDecoder = struct {
                 },
                 .contains => {
                     op = .{ .contains = try d.nonNullScalar(entry.node, "expect.outputs.contains") };
+                    op_count += 1;
+                },
+                .starts_with => {
+                    op = .{ .starts_with = try d.nonNullScalar(entry.node, "expect.outputs.starts_with") };
+                    op_count += 1;
+                },
+                .ends_with => {
+                    op = .{ .ends_with = try d.nonNullScalar(entry.node, "expect.outputs.ends_with") };
+                    op_count += 1;
+                },
+                .is_empty => {
+                    if (entry.node.value != .bool) {
+                        return d.fail("line {d}: expect.outputs.is_empty must be a boolean", .{entry.line});
+                    }
+                    op = .{ .is_empty = entry.node.value.bool };
                     op_count += 1;
                 },
                 .in => {
@@ -1515,7 +1533,7 @@ const SuiteDecoder = struct {
 
         if (op_count == 0) {
             return d.fail(
-                "line {d}: output assertion for \"{s}\" requires an operator (equals, not_equals, contains, in, exists, gt, gte, lt, or lte)",
+                "line {d}: output assertion for \"{s}\" requires an operator (equals, not_equals, contains, starts_with, ends_with, is_empty, in, exists, gt, gte, lt, or lte)",
                 .{ source.line, output_name },
             );
         }
@@ -2047,4 +2065,45 @@ test "evaluateReport records structured assertion failures and text render inclu
     const txt = try render(a, rep, .text);
     try testing.expect(std.mem.indexOf(u8, txt, "[FAIL] failing-assertions") != null);
     try testing.expect(std.mem.indexOf(u8, txt, "result: FAIL") != null);
+}
+
+test "expect.outputs evaluates starts_with, ends_with, and is_empty predicates" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: string-ops-eval
+        \\outputs:
+        \\  payload:
+        \\    node: emit
+        \\nodes:
+        \\  - id: emit
+        \\    type: template
+        \\    with:
+        \\      template: '{"header":"REPORT-2026","footer":"END-OK","items":[],"filled":[1]}'
+    , &diag);
+
+    const suite = try parseSuite(a,
+        \\cases:
+        \\  - name: pass-extended-ops
+        \\    expect:
+        \\      outputs:
+        \\        payload:
+        \\          - pointer: /header
+        \\            starts_with: "REPORT-"
+        \\          - pointer: /footer
+        \\            ends_with: "-OK"
+        \\          - pointer: /items
+        \\            is_empty: true
+        \\          - pointer: /filled
+        \\            is_empty: false
+        \\          - pointer: /missing
+        \\            is_empty: true
+    , &diag);
+
+    const rep = try runPortable(a, wf, suite, &diag);
+    try testing.expect(rep.passed);
+    try testing.expectEqual(@as(usize, 1), rep.passed_cases);
 }
