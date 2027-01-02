@@ -61,7 +61,7 @@ const usage =
     \\  dagobert run [-concurrency N] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-checkpoint <cp.json>] [-cache <cache.json>] [-outputs <outputs.json>] [-outputs-only] [-trace <trace.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
     \\  dagobert graph [-format mermaid|dot|json] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
     \\  dagobert plan [-format text|json] [-input k=v] [-inputs-json JSON] [-resume <cp.json>] [-cache <cache.json>] [-worker ws://host:port] [-worker-auth-env VAR] <workflow.yaml>
-    \\  dagobert eval [-format text|json] [-workflow <workflow.yaml>] [-concurrency N] [-worker ws://host:port] [-worker-auth-env VAR] <suite.yaml>
+    \\  dagobert eval [-format text|json] [-workflow <workflow.yaml>] [-filter substr] [-concurrency N] [-worker ws://host:port] [-worker-auth-env VAR] <suite.yaml>
     \\  dagobert worker [-listen 127.0.0.1:7070] [-concurrency N] [-allow-shell] [-auth-env VAR] [-allow-origin ORIGIN]
     \\
 ;
@@ -111,6 +111,7 @@ const Args = struct {
     graph_format: graph_export.Format = .mermaid,
     plan_format: plan_export.Format = .text,
     eval_format: eval_runner.Format = .text,
+    eval_filter: ?[]const u8 = null,
     listen: []const u8 = "127.0.0.1:7070",
     allow_shell: bool = false,
     auth_env: ?[]const u8 = null,
@@ -161,6 +162,9 @@ const Args = struct {
             } else if (args.command == .eval and std.mem.eql(u8, name, "workflow")) {
                 if (value.len == 0) return null;
                 args.workflow_path = value;
+            } else if (args.command == .eval and std.mem.eql(u8, name, "filter")) {
+                if (value.len == 0) return null;
+                args.eval_filter = value;
             } else if ((args.command == .run or args.command == .plan) and std.mem.eql(u8, name, "resume")) {
                 if (value.len == 0) return null;
                 args.resume_path = value;
@@ -583,7 +587,7 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
             }
         },
         .eval => {
-            const report = evalUntilSignal(arena, io, engine, wf, maybe_suite.?, problem) catch |err| return reported(err);
+            const report = evalUntilSignal(arena, io, engine, wf, maybe_suite.?, .{ .filter = args.eval_filter }, problem) catch |err| return reported(err);
             const rendered = try eval_runner.render(arena, report, args.eval_format);
             try stdout.writeAll(rendered);
             if (rendered.len == 0 or rendered[rendered.len - 1] != '\n') {
@@ -623,6 +627,7 @@ fn evalUntilSignal(
     engine: Engine,
     wf: workflow.Workflow,
     suite: eval_runner.Suite,
+    options: eval_runner.Options,
     problem: *[]const u8,
 ) !eval_runner.SuiteReport {
     const Event = union(enum) { eval: eval_runner.Error!eval_runner.SuiteReport, signal: void };
@@ -632,7 +637,7 @@ fn evalUntilSignal(
 
     try signals.install();
     try select.concurrent(.signal, signals.wait, .{io});
-    try select.concurrent(.eval, eval_runner.runNative, .{ arena, io, engine, wf, suite, problem });
+    try select.concurrent(.eval, eval_runner.runNativeOptions, .{ arena, io, engine, wf, suite, options, problem });
     var event: ?Event = try select.await();
     while (event) |e| : (event = select.cancel()) switch (e) {
         .eval => |result| return result,
@@ -863,6 +868,7 @@ test "parses arguments" {
     try std.testing.expectEqual(.eval, ev_default.command);
     try std.testing.expectEqual(.text, ev_default.eval_format);
     try std.testing.expectEqual(@as(?[]const u8, null), ev_default.workflow_path);
+    try std.testing.expectEqual(@as(?[]const u8, null), ev_default.eval_filter);
     try std.testing.expectEqualStrings("suite.eval.yaml", ev_default.path);
 
     const ev_full = Args.parse(a, &.{
@@ -871,6 +877,8 @@ test "parses arguments" {
         "json",
         "-workflow",
         "examples/hybrid.yaml",
+        "-filter",
+        "tier=pro",
         "--concurrency=2",
         "-worker",
         "ws://127.0.0.1:7070",
@@ -880,6 +888,7 @@ test "parses arguments" {
     try std.testing.expectEqual(.eval, ev_full.command);
     try std.testing.expectEqual(.json, ev_full.eval_format);
     try std.testing.expectEqualStrings("examples/hybrid.yaml", ev_full.workflow_path.?);
+    try std.testing.expectEqualStrings("tier=pro", ev_full.eval_filter.?);
     try std.testing.expectEqual(2, ev_full.concurrency);
     try std.testing.expectEqual(1, ev_full.workers.len);
     try std.testing.expectEqualStrings("DAGOBERT_WORKER_TOKEN", ev_full.worker_auth_env.?);
@@ -906,6 +915,7 @@ test "parses arguments" {
         &.{ "plan", "-checkpoint", "c", "w.yaml" },  &.{ "plan", "-outputs-only", "w.yaml" },
         &.{"eval"},                                  &.{ "eval", "-format", "mermaid", "s.yaml" },
         &.{ "eval", "-workflow=", "s.yaml" },        &.{ "run", "-workflow", "w.yaml", "s.yaml" },
+        &.{ "eval", "-filter=", "s.yaml" },          &.{ "run", "-filter", "sub", "w.yaml" },
         &.{ "eval", "-concurrency", "0", "s.yaml" }, &.{ "eval", "-input", "k=v", "s.yaml" },
     }) |argv| try std.testing.expectEqual(null, Args.parse(a, argv));
 }

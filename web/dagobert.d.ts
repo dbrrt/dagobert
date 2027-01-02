@@ -303,6 +303,7 @@ export type EvalFormat = "json" | "text";
 
 export interface EvalOptions {
   format?: EvalFormat;
+  filter?: string;
 }
 
 export interface EvalAssertionFailure {
@@ -323,6 +324,7 @@ export interface EvalCaseReport {
   skipped: number;
   condition_skipped: number;
   cached: number;
+  fallbacks_used: number;
   budget_exceeded: string | null;
   total_input_tokens: number;
   total_output_tokens: number;
@@ -340,6 +342,7 @@ export interface EvalSuiteReport {
   total_cases: number;
   passed_cases: number;
   failed_cases: number;
+  fallbacks_used: number;
   duration_us: number;
   cases: EvalCaseReport[];
 }

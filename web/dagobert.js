@@ -206,6 +206,7 @@ export class Dagobert {
     } else if (options && typeof options === "object") {
       const wireOpts = {};
       if (options.format !== undefined) wireOpts.format = options.format;
+      if (options.filter !== undefined && options.filter !== null) wireOpts.filter = options.filter;
       if (Object.keys(wireOpts).length > 0) {
         optsStr = JSON.stringify(wireOpts);
       }

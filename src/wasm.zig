@@ -635,6 +635,7 @@ pub export fn dagobert_eval(
 
     var diag: []const u8 = "";
     var format: eval_runner.Format = .json;
+    var filter: ?[]const u8 = null;
 
     if (opts_ptr != null and opts_len > 0) {
         const raw = std.mem.trim(u8, opts_ptr.?[0..opts_len], &std.ascii.whitespace);
@@ -651,6 +652,12 @@ pub export fn dagobert_eval(
                             if (v != .string) return failJson("\"format\" must be \"text\" or \"json\"");
                             format = eval_runner.parseFormat(v.string) orelse
                                 return failJson("\"format\" must be \"text\" or \"json\"");
+                        }
+                    } else if (std.mem.eql(u8, key, "filter")) {
+                        const v = parsed.object.get(key).?;
+                        if (v != .null) {
+                            if (v != .string) return failJson("\"filter\" must be a string");
+                            if (v.string.len > 0) filter = v.string;
                         }
                     } else {
                         const msg = std.fmt.allocPrint(a, "unknown eval option \"{s}\"", .{key}) catch return failJson("out of memory");
@@ -681,7 +688,7 @@ pub export fn dagobert_eval(
         error.InvalidSuite => return failJson(diag),
         error.OutOfMemory => return failJson("out of memory"),
     };
-    const report = eval_runner.runPortable(a, wf, suite, &diag) catch |err| switch (err) {
+    const report = eval_runner.runPortableOptions(a, wf, suite, .{ .filter = filter }, &diag) catch |err| switch (err) {
         error.InvalidSuite, error.InvalidWorkflow => return failJson(diag),
         error.OutOfMemory => return failJson("out of memory"),
     };
@@ -2901,4 +2908,124 @@ test "wasm executes zero-hop extract and map pipeline and rejects invalid refere
         "SELECT id FROM tasks;",
         rep.object.get("outputs").?.object.get("sql").?.string,
     );
+}
+
+test "dagobert_eval supports defaults, matrix sweeps, simulated duration_ms, node_fallback, and filter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-matrix-eval
+        \\budget:
+        \\  max_duration_ms: 150
+        \\outputs:
+        \\  top_item:
+        \\    node: pick_top
+        \\    default: "DEADLINE"
+        \\nodes:
+        \\  - id: gen
+        \\    type: llm
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: '[{"name":"Fallback","score":10}]'
+        \\    with:
+        \\      provider: openai
+        \\      model: gpt-4o-mini
+        \\      prompt: "list"
+        \\  - id: raw_json
+        \\    type: extract
+        \\    depends_on: [gen]
+        \\    with:
+        \\      from: gen
+        \\      mode: json
+        \\  - id: pick_top
+        \\    type: map
+        \\    depends_on: [raw_json]
+        \\    with:
+        \\      from: raw_json
+        \\      sort_by:
+        \\        pointer: /score
+        \\        order: desc
+        \\      limit: 1
+        \\      template: "{{item.name}}"
+        \\      join_separator: ""
+    ;
+
+    const suite_yaml =
+        \\name: wasm-matrix
+        \\defaults:
+        \\  expect:
+        \\    succeeded: true
+        \\    max_duration_ms: 100
+        \\cases:
+        \\  - name: item-sweep
+        \\    matrix:
+        \\      winner: ["One", "Two"]
+        \\    mocks:
+        \\      gen:
+        \\        output: "Result:\n```json\n[{\"name\":\"{{matrix.winner}}\",\"score\":99},{\"name\":\"Other\",\"score\":1}]\n```"
+        \\        duration_ms: 30
+        \\    expect:
+        \\      fallbacks_used: 0
+        \\      node_fallback:
+        \\        gen: false
+        \\      outputs:
+        \\        top_item: "{{matrix.winner}}"
+        \\  - name: fallback-case
+        \\    mocks:
+        \\      gen:
+        \\        failure: "502 bad gateway"
+        \\        duration_ms: 25
+        \\    expect:
+        \\      fallbacks_used: 1
+        \\      node_fallback:
+        \\        gen: true
+        \\      outputs:
+        \\        top_item: "Fallback"
+        \\  - name: deadline-case
+        \\    mocks:
+        \\      gen:
+        \\        output: '[{"name":"Slow","score":1}]'
+        \\        duration_ms: 250
+        \\    expect:
+        \\      succeeded: false
+        \\      budget_exceeded: "max_duration_ms"
+        \\      max_duration_ms: 300
+    ;
+
+    // Run full 4-case expanded suite
+    try testing.expectEqual(
+        @as(u32, 1),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, suite_yaml.ptr, suite_yaml.len, null, 0),
+    );
+    const full = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const full_rep = full.object.get("report").?.object;
+    try testing.expect(full_rep.get("passed").?.bool);
+    try testing.expectEqual(@as(i64, 4), full_rep.get("total_cases").?.integer);
+    try testing.expectEqual(@as(i64, 1), full_rep.get("fallbacks_used").?.integer);
+
+    // Run with filter option selecting only `winner=Two`
+    const filter_opts = "{\"format\":\"text\",\"filter\":\"winner=Two\"}";
+    try testing.expectEqual(
+        @as(u32, 1),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, suite_yaml.ptr, suite_yaml.len, filter_opts.ptr, filter_opts.len),
+    );
+    const filtered = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const filt_rep = filtered.object.get("report").?.object;
+    try testing.expect(filt_rep.get("passed").?.bool);
+    try testing.expectEqual(@as(i64, 1), filt_rep.get("total_cases").?.integer);
+    try testing.expectEqualStrings(
+        "item-sweep [winner=Two]",
+        filt_rep.get("cases").?.array.items[0].object.get("name").?.string,
+    );
+
+    // Reject non-string filter option
+    const bad_filter = "{\"filter\":123}";
+    try testing.expectEqual(
+        @as(u32, 0),
+        dagobert_eval(wf_yaml.ptr, wf_yaml.len, suite_yaml.ptr, suite_yaml.len, bad_filter.ptr, bad_filter.len),
+    );
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(std.mem.indexOf(u8, bad.object.get("error").?.string, "\"filter\" must be a string") != null);
 }

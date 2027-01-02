@@ -98,6 +98,7 @@ pub const Report = struct {
     budget_exceeded: ?[]const u8 = null,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
+    elapsed_ms: u64 = 0,
 
     pub fn succeeded(r: Report) bool {
         return r.failed == 0 and r.skipped == r.condition_skipped and !r.canceled and r.budget_exceeded == null;
@@ -141,6 +142,8 @@ attempts: []u32,
 accum_input_tokens: []?u64,
 accum_output_tokens: []?u64,
 last_model: [][]const u8,
+node_finish_ms: []u64,
+retry_ready_ms: []?u64,
 waiting: []usize,
 ready: std.ArrayList(usize),
 next_ready: usize = 0,
@@ -188,6 +191,10 @@ pub fn initWithInputs(
     @memset(accum_out, null);
     const last_model = try arena.alloc([]const u8, n);
     @memset(last_model, "");
+    const node_finish_ms = try arena.alloc(u64, n);
+    @memset(node_finish_ms, 0);
+    const retry_ready_ms = try arena.alloc(?u64, n);
+    @memset(retry_ready_ms, null);
     const waiting = try arena.alloc(usize, n);
     const ready: std.ArrayList(usize) = try .initCapacity(arena, n);
     const skipped_events: std.ArrayList(SkipEvent) = try .initCapacity(arena, n);
@@ -207,6 +214,8 @@ pub fn initWithInputs(
         .accum_input_tokens = accum_in,
         .accum_output_tokens = accum_out,
         .last_model = last_model,
+        .node_finish_ms = node_finish_ms,
+        .retry_ready_ms = retry_ready_ms,
         .waiting = waiting,
         .ready = ready,
         .skipped_events = skipped_events,
@@ -518,6 +527,7 @@ pub fn completeCached(
         .attempts = 0,
         .cached = true,
     };
+    s.node_finish_ms[index] = s.depFinishMs(index);
     s.results[index] = result;
     if (!s.canceled and s.budget_exceeded == null) {
         try s.notifyDependents(arena, index);
@@ -621,6 +631,35 @@ pub fn noteElapsedMs(s: *Scheduler, arena: Allocator, elapsed_ms: u64) Allocator
     try s.checkBudget(arena);
 }
 
+/// Returns the maximum simulated finish timestamp across succeeded direct dependencies of `index`.
+pub fn depFinishMs(s: *const Scheduler, index: usize) u64 {
+    var max_ms: u64 = 0;
+    for (s.graph.dependencies[index]) |dep| {
+        if (s.results[dep]) |res| {
+            if (res.status == .succeeded and s.node_finish_ms[dep] > max_ms) {
+                max_ms = s.node_finish_ms[dep];
+            }
+        }
+    }
+    return max_ms;
+}
+
+/// Advances critical-path simulated elapsed time for one attempt of `index`
+/// (propagating upstream dependency finish times and any prior retry backoffs)
+/// and checks `budget.max_duration_ms` sans-I/O.
+pub fn noteSimulatedAttemptMs(s: *Scheduler, arena: Allocator, index: usize, duration_ms: u64) Allocator.Error!void {
+    const start_ms = s.retry_ready_ms[index] orelse s.depFinishMs(index);
+    const finish_ms = start_ms +| duration_ms;
+    s.node_finish_ms[index] = finish_ms;
+    s.retry_ready_ms[index] = null;
+    try s.noteElapsedMs(arena, finish_ms);
+}
+
+/// Schedules the next simulated attempt of `index` after `delay_ms` retry backoff.
+pub fn noteSimulatedRetryDelayMs(s: *Scheduler, index: usize, delay_ms: u64) void {
+    s.retry_ready_ms[index] = s.node_finish_ms[index] +| delay_ms;
+}
+
 fn checkBudget(s: *Scheduler, arena: Allocator) Allocator.Error!void {
     if (s.budget_exceeded != null) return;
     const b = s.wf.budget orelse return;
@@ -694,6 +733,7 @@ pub fn finish(s: *const Scheduler, arena: Allocator) Allocator.Error!Report {
         .budget_exceeded = s.budget_exceeded,
         .total_input_tokens = s.spent_input_tokens,
         .total_output_tokens = s.spent_output_tokens,
+        .elapsed_ms = s.elapsed_ms,
     };
     for (s.graph.order, ordered) |index, *out| {
         out.* = s.results[index] orelse .{ .node = s.wf.nodes[index].id, .status = .skipped };

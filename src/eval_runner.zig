@@ -52,6 +52,7 @@ pub const NodeMock = struct {
     output: []const u8 = "",
     failure: ?[]const u8 = null,
     usage: Executor.Usage = .{},
+    duration_ms: ?u64 = null,
 };
 
 pub const NamedMock = struct {
@@ -62,6 +63,11 @@ pub const NamedMock = struct {
 pub const NodeStatusAssertion = struct {
     node: []const u8,
     status: Scheduler.Status,
+};
+
+pub const NodeFallbackAssertion = struct {
+    node: []const u8,
+    fallback_used: bool,
 };
 
 pub const OutputAssertion = struct {
@@ -79,8 +85,36 @@ pub const Expectation = struct {
     succeeded: ?bool = null,
     budget_exceeded: ?BudgetExpectation = null,
     max_total_tokens: ?u64 = null,
+    max_duration_ms: ?u64 = null,
+    fallbacks_used: ?usize = null,
     node_status: []const NodeStatusAssertion = &.{},
+    node_fallback: []const NodeFallbackAssertion = &.{},
     outputs: []const OutputAssertion = &.{},
+};
+
+pub const max_matrix_combinations: usize = 256;
+
+pub const MatrixValue = struct {
+    scalar: []const u8,
+    json: std.json.Value,
+};
+
+pub const MatrixAxis = struct {
+    key: []const u8,
+    values: []const MatrixValue,
+};
+
+pub const CaseMatrix = []const MatrixAxis;
+
+pub const SuiteDefaults = struct {
+    inputs: std.json.ObjectMap = .empty,
+    mocks: []const NamedMock = &.{},
+    expect: ?Expectation = null,
+};
+
+pub const Options = struct {
+    /// Optional substring filter matched against expanded case names AFTER full-suite upfront validation.
+    filter: ?[]const u8 = null,
 };
 
 pub const Case = struct {
@@ -96,6 +130,7 @@ pub const Suite = struct {
     description: []const u8 = "",
     workflow: ?[]const u8 = null,
     share_cache: bool = false,
+    defaults: SuiteDefaults = .{},
     cases: []const Case,
 };
 
@@ -138,6 +173,7 @@ pub const CaseReport = struct {
     skipped: usize = 0,
     condition_skipped: usize = 0,
     cached: usize = 0,
+    fallbacks_used: usize = 0,
     budget_exceeded: ?[]const u8 = null,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
@@ -164,6 +200,8 @@ pub const CaseReport = struct {
         try jw.write(cr.condition_skipped);
         try jw.objectField("cached");
         try jw.write(cr.cached);
+        try jw.objectField("fallbacks_used");
+        try jw.write(cr.fallbacks_used);
         try jw.objectField("budget_exceeded");
         try jw.write(cr.budget_exceeded);
         try jw.objectField("total_input_tokens");
@@ -195,13 +233,15 @@ pub const SuiteReport = struct {
     total_cases: usize,
     passed_cases: usize,
     failed_cases: usize,
+    fallbacks_used: usize = 0,
     duration_us: u64 = 0,
     cases: []const CaseReport,
 };
 
 /// Decodes and validates a single YAML evaluation suite. Rejects unknown
-/// fields, duplicate case names, duplicate mock/status/output keys, and empty
-/// case lists before running anything.
+/// fields, duplicate case names (before and after `matrix` expansion),
+/// unknown `{{matrix.<axis>}}` placeholders, `> 256` matrix combinations per
+/// case, and empty case lists before running anything.
 pub fn parseSuite(arena: Allocator, source: []const u8, diag: *[]const u8) error{ InvalidSuite, OutOfMemory }!Suite {
     const decoder: SuiteDecoder = .{ .arena = arena, .diag = diag };
     const root = yaml.parse(arena, source, diag) catch |err| switch (err) {
@@ -210,9 +250,11 @@ pub fn parseSuite(arena: Allocator, source: []const u8, diag: *[]const u8) error
     } orelse return decoder.fail("eval suite is empty", .{});
 
     var suite: Suite = .{ .cases = &.{} };
+    var raw_defaults: SuiteDecoder.RawDefaults = .{};
+    var raw_cases: []const SuiteDecoder.RawCase = &.{};
     var saw_cases = false;
 
-    const Field = enum { name, description, workflow, share_cache, cases };
+    const Field = enum { name, description, workflow, share_cache, defaults, cases };
     for (try decoder.mapping(root, "eval suite")) |entry| {
         switch (std.meta.stringToEnum(Field, entry.key) orelse
             return decoder.unknownField(entry, "eval suite")) {
@@ -234,36 +276,42 @@ pub fn parseSuite(arena: Allocator, source: []const u8, diag: *[]const u8) error
                 }
                 suite.share_cache = entry.node.value.bool;
             },
+            .defaults => {
+                if (entry.node.value != .null) {
+                    raw_defaults = try decoder.suiteDefaults(entry.node);
+                    suite.defaults = try raw_defaults.toPublic(arena);
+                }
+            },
             .cases => {
                 saw_cases = true;
                 if (entry.node.data != .sequence or entry.node.data.sequence.len == 0) {
                     return decoder.fail("line {d}: cases must be a non-empty list", .{entry.node.line});
                 }
                 const items = entry.node.data.sequence;
-                const cases = try arena.alloc(Case, items.len);
-                for (items, cases, 0..) |item, *dst, idx| {
-                    const parsed_case = try decoder.oneCase(item);
-                    for (cases[0..idx]) |prev| {
-                        if (std.mem.eql(u8, prev.name, parsed_case.name)) {
-                            return decoder.fail("line {d}: duplicate case name \"{s}\"", .{ item.line, parsed_case.name });
-                        }
-                    }
-                    dst.* = parsed_case;
+                const parsed = try arena.alloc(SuiteDecoder.RawCase, items.len);
+                for (items, parsed) |item, *dst| {
+                    dst.* = try decoder.oneRawCase(item);
                 }
-                suite.cases = cases;
+                raw_cases = parsed;
             },
         }
     }
 
-    if (!saw_cases or suite.cases.len == 0) {
+    if (!saw_cases or raw_cases.len == 0) {
         return decoder.fail("eval suite has no cases", .{});
     }
+
+    var expanded: std.ArrayList(Case) = .empty;
+    for (raw_cases) |rc| {
+        try decoder.expandRawCase(raw_defaults, rc, &expanded);
+    }
+    suite.cases = expanded.items;
     return suite;
 }
 
 /// Validates upfront that every case's `inputs` conform to `wf.inputs`, every
-/// `mocks` and `expect.node_status` node ID exists in `wf.nodes`, and every
-/// `expect.outputs` key is declared in `wf.outputs`.
+/// `mocks`, `expect.node_status`, and `expect.node_fallback` node ID exists in
+/// `wf.nodes`, and every `expect.outputs` key is declared in `wf.outputs`.
 pub fn validateSuiteAgainstWorkflow(
     arena: Allocator,
     suite: Suite,
@@ -297,6 +345,17 @@ pub fn validateSuiteAgainstWorkflow(
                     arena,
                     "case \"{s}\": expect.node_status references unknown node \"{s}\"",
                     .{ c.name, ns.node },
+                );
+                return error.InvalidSuite;
+            }
+        }
+
+        for (c.expect.node_fallback) |nf| {
+            if (!workflowHasNode(wf, nf.node)) {
+                diag.* = try std.fmt.allocPrint(
+                    arena,
+                    "case \"{s}\": expect.node_fallback references unknown node \"{s}\"",
+                    .{ c.name, nf.node },
                 );
                 return error.InvalidSuite;
             }
@@ -419,6 +478,36 @@ pub fn evaluateReport(
         }
     }
 
+    if (expect.max_duration_ms) |cap_ms| {
+        if (report.elapsed_ms > cap_ms) {
+            try failures.append(arena, .{
+                .kind = "max_duration_ms",
+                .expected = try std.fmt.allocPrint(arena, "<= {d}ms", .{cap_ms}),
+                .actual = try std.fmt.allocPrint(arena, "{d}ms", .{report.elapsed_ms}),
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "expected duration <= {d}ms, got {d}ms",
+                    .{ cap_ms, report.elapsed_ms },
+                ),
+            });
+        }
+    }
+
+    if (expect.fallbacks_used) |want_fb| {
+        if (report.fallbacks_used != want_fb) {
+            try failures.append(arena, .{
+                .kind = "fallbacks_used",
+                .expected = try std.fmt.allocPrint(arena, "{d}", .{want_fb}),
+                .actual = try std.fmt.allocPrint(arena, "{d}", .{report.fallbacks_used}),
+                .message = try std.fmt.allocPrint(
+                    arena,
+                    "expected fallbacks_used == {d}, got {d}",
+                    .{ want_fb, report.fallbacks_used },
+                ),
+            });
+        }
+    }
+
     for (expect.node_status) |ns| {
         const maybe_res = findNodeResult(report.results, ns.node);
         const actual_status: Scheduler.Status = if (maybe_res) |r| r.status else .skipped;
@@ -440,6 +529,27 @@ pub fn evaluateReport(
                 .target = ns.node,
                 .expected = @tagName(ns.status),
                 .actual = @tagName(actual_status),
+                .message = msg,
+            });
+        }
+    }
+
+    for (expect.node_fallback) |nf| {
+        const maybe_res = findNodeResult(report.results, nf.node);
+        const actual_fb = if (maybe_res) |r| r.fallback_used else false;
+        if (actual_fb != nf.fallback_used) {
+            const expected_str = if (nf.fallback_used) "true" else "false";
+            const actual_str = if (actual_fb) "true" else "false";
+            const msg = try std.fmt.allocPrint(
+                arena,
+                "node \"{s}\": expected fallback_used == {s}, got {s}",
+                .{ nf.node, expected_str, actual_str },
+            );
+            try failures.append(arena, .{
+                .kind = "node_fallback",
+                .target = nf.node,
+                .expected = expected_str,
+                .actual = actual_str,
                 .message = msg,
             });
         }
@@ -553,25 +663,46 @@ pub fn runNative(
     suite: Suite,
     diag: *[]const u8,
 ) Error!SuiteReport {
+    return runNativeOptions(arena, io, base_engine, wf, suite, .{}, diag);
+}
+
+pub fn runNativeOptions(
+    arena: Allocator,
+    io: Io,
+    base_engine: Engine,
+    wf: workflow.Workflow,
+    suite: Suite,
+    options: Options,
+    diag: *[]const u8,
+) Error!SuiteReport {
     try validateNativeWorkflowUpfront(arena, base_engine, wf, suite, diag);
     try validateSuiteAgainstWorkflow(arena, suite, wf, diag);
+
+    const selected = try filterCases(arena, suite.cases, options.filter);
 
     var shared_cache: ?Cache = if (suite.share_cache) Cache.init(arena) else null;
     defer if (shared_cache) |*sc| sc.deinit();
 
     const suite_start: Io.Timestamp = .now(io, .awake);
-    const case_reports = try arena.alloc(CaseReport, suite.cases.len);
+    const case_reports = try arena.alloc(CaseReport, selected.len);
     var passed_cases: usize = 0;
+    var total_fallbacks: usize = 0;
 
-    for (suite.cases, case_reports) |c, *dst| {
+    for (selected, case_reports) |c, *dst| {
         var case_arena: std.heap.ArenaAllocator = .init(arena);
         defer case_arena.deinit();
         const ca = case_arena.allocator();
 
+        const use_sim_clock = hasSimulatedDuration(c.mocks);
+        const sim_table: ?[]const ?u64 = if (use_sim_clock)
+            try buildSimulatedDurationTable(ca, wf, c.mocks)
+        else
+            null;
+
         const case_executors = try buildMockedExecutorMap(ca, base_engine.executors, wf, c.mocks);
         const case_engine: Engine = .{
             .executors = case_executors,
-            .concurrency = base_engine.concurrency,
+            .concurrency = if (use_sim_clock) 1 else base_engine.concurrency,
             .logger = base_engine.logger,
         };
 
@@ -580,6 +711,7 @@ pub fn runNative(
         const report = case_engine.runOptions(ca, io, wf, .{
             .inputs = c.inputs,
             .cache = if (shared_cache) |*sc| sc else null,
+            .simulated_node_duration_ms = sim_table,
         }, &run_diag) catch |err| switch (err) {
             error.InvalidWorkflow => {
                 diag.* = try arena.dupe(u8, run_diag);
@@ -588,24 +720,26 @@ pub fn runNative(
             error.InvalidCheckpoint => unreachable,
             error.OutOfMemory => return error.OutOfMemory,
         };
-        const dur_us = elapsedUs(io, case_start);
+        const dur_us = if (use_sim_clock) report.elapsed_ms *| 1000 else elapsedUs(io, case_start);
 
         const failures = try evaluateReport(ca, c.expect, report);
         const cloned = try cloneCaseReport(arena, c.name, dur_us, report, failures);
         if (cloned.passed) passed_cases += 1;
+        total_fallbacks += cloned.fallbacks_used;
         dst.* = cloned;
     }
 
     const total_dur_us = elapsedUs(io, suite_start);
-    const failed_cases = suite.cases.len - passed_cases;
+    const failed_cases = selected.len - passed_cases;
     return .{
         .suite = if (suite.name.len > 0) suite.name else wf.name,
         .workflow = wf.name,
         .share_cache = suite.share_cache,
         .passed = failed_cases == 0,
-        .total_cases = suite.cases.len,
+        .total_cases = selected.len,
         .passed_cases = passed_cases,
         .failed_cases = failed_cases,
+        .fallbacks_used = total_fallbacks,
         .duration_us = total_dur_us,
         .cases = case_reports,
     };
@@ -613,25 +747,38 @@ pub fn runNative(
 
 /// Pure sans-I/O evaluation runner for WASM and offline sandboxes. Executes all
 /// portable zero-hop built-ins (`template`, `json`, `guard`, `coalesce`, `rank`,
-/// `switch`, `chunk`, `aggregate`) directly and requires `mocks` entries for
-/// reachable external worker nodes (`llm`, `embed`, `http`, `shell`, or custom).
+/// `switch`, `chunk`, `aggregate`, `extract`, `map`) directly and requires `mocks`
+/// entries for reachable external worker nodes (`llm`, `embed`, `http`, `shell`, or custom).
 pub fn runPortable(
     arena: Allocator,
     wf: workflow.Workflow,
     suite: Suite,
     diag: *[]const u8,
 ) Error!SuiteReport {
+    return runPortableOptions(arena, wf, suite, .{}, diag);
+}
+
+pub fn runPortableOptions(
+    arena: Allocator,
+    wf: workflow.Workflow,
+    suite: Suite,
+    options: Options,
+    diag: *[]const u8,
+) Error!SuiteReport {
     const graph = try validatePortableWorkflowUpfront(arena, wf, suite, diag);
     try validateSuiteAgainstWorkflow(arena, suite, wf, diag);
     try checkUnconditionalExternalMocks(arena, wf, graph, suite, diag);
 
+    const selected = try filterCases(arena, suite.cases, options.filter);
+
     var shared_cache: ?Cache = if (suite.share_cache) Cache.init(arena) else null;
     defer if (shared_cache) |*sc| sc.deinit();
 
-    const case_reports = try arena.alloc(CaseReport, suite.cases.len);
+    const case_reports = try arena.alloc(CaseReport, selected.len);
     var passed_cases: usize = 0;
+    var total_fallbacks: usize = 0;
 
-    for (suite.cases, case_reports) |c, *dst| {
+    for (selected, case_reports) |c, *dst| {
         var case_arena: std.heap.ArenaAllocator = .init(arena);
         defer case_arena.deinit();
         const ca = case_arena.allocator();
@@ -645,6 +792,7 @@ pub fn runPortable(
             error.OutOfMemory => return error.OutOfMemory,
         };
 
+        const use_sim_clock = hasSimulatedDuration(c.mocks);
         var scheduler = try Scheduler.initWithInputs(ca, wf, graph, 1, wf_inputs);
 
         while (true) {
@@ -664,7 +812,8 @@ pub fn runPortable(
                 }
             }
 
-            const outcome: Executor.Outcome = if (findMock(c.mocks, job.node.id)) |m|
+            const maybe_mock = findMock(c.mocks, job.node.id);
+            const outcome: Executor.Outcome = if (maybe_mock) |m|
                 .{
                     .output = m.output,
                     .failure = m.failure,
@@ -686,9 +835,12 @@ pub fn runPortable(
                 return error.InvalidSuite;
             };
 
+            const sim_ms: u64 = if (maybe_mock) |m| (m.duration_ms orelse 0) else 0;
+            try scheduler.noteSimulatedAttemptMs(ca, job.index, sim_ms);
+
             switch (try scheduler.completeOutcome(ca, job.index, outcome)) {
                 .finished => |res| {
-                    if (res.status == .succeeded and job.node.cache) {
+                    if (res.status == .succeeded and !res.fallback_used and job.node.cache) {
                         if (shared_cache) |*sc| {
                             if (cache_key) |key| {
                                 try sc.put(.{
@@ -702,6 +854,7 @@ pub fn runPortable(
                     }
                 },
                 .retry => |r| {
+                    scheduler.noteSimulatedRetryDelayMs(r.index, r.delay_ms);
                     _ = try scheduler.releaseRetry(ca, r.index);
                 },
             }
@@ -710,20 +863,23 @@ pub fn runPortable(
         while (scheduler.takeSkipped()) |_| {}
         const report = try scheduler.finish(ca);
         const failures = try evaluateReport(ca, c.expect, report);
-        const cloned = try cloneCaseReport(arena, c.name, 0, report, failures);
+        const dur_us: u64 = if (use_sim_clock) report.elapsed_ms *| 1000 else 0;
+        const cloned = try cloneCaseReport(arena, c.name, dur_us, report, failures);
         if (cloned.passed) passed_cases += 1;
+        total_fallbacks += cloned.fallbacks_used;
         dst.* = cloned;
     }
 
-    const failed_cases = suite.cases.len - passed_cases;
+    const failed_cases = selected.len - passed_cases;
     return .{
         .suite = if (suite.name.len > 0) suite.name else wf.name,
         .workflow = wf.name,
         .share_cache = suite.share_cache,
         .passed = failed_cases == 0,
-        .total_cases = suite.cases.len,
+        .total_cases = selected.len,
         .passed_cases = passed_cases,
         .failed_cases = failed_cases,
+        .fallbacks_used = total_fallbacks,
         .duration_us = 0,
         .cases = case_reports,
     };
@@ -750,6 +906,12 @@ fn renderText(arena: Allocator, report: SuiteReport) Allocator.Error![]const u8 
     if (report.share_cache) {
         try out.appendSlice(arena, " [share_cache]");
     }
+    if (report.fallbacks_used > 0) {
+        try out.print(arena, " [{d} fallback(s)]", .{report.fallbacks_used});
+    }
+    if (report.total_cases == 0) {
+        try out.appendSlice(arena, " (no cases matched filter)");
+    }
     if (report.duration_us > 0) {
         try out.print(arena, " ({d}us)", .{report.duration_us});
     }
@@ -760,6 +922,9 @@ fn renderText(arena: Allocator, report: SuiteReport) Allocator.Error![]const u8 
         try out.print(arena, "  [{s}] {s} ({d} tokens", .{ badge, cr.name, cr.total_tokens });
         if (cr.cached > 0) {
             try out.print(arena, ", {d} cached", .{cr.cached});
+        }
+        if (cr.fallbacks_used > 0) {
+            try out.print(arena, ", {d} fallback", .{cr.fallbacks_used});
         }
         if (cr.budget_exceeded != null) {
             try out.appendSlice(arena, ", budget exceeded");
@@ -1029,6 +1194,7 @@ fn cloneCaseReport(
             },
             .attempts = src.attempts,
             .cached = src.cached,
+            .fallback_used = src.fallback_used,
         };
     }
 
@@ -1061,6 +1227,7 @@ fn cloneCaseReport(
         .skipped = report.skipped,
         .condition_skipped = report.condition_skipped,
         .cached = report.cached,
+        .fallbacks_used = report.fallbacks_used,
         .budget_exceeded = if (report.budget_exceeded) |b| try dst_arena.dupe(u8, b) else null,
         .total_input_tokens = report.total_input_tokens,
         .total_output_tokens = report.total_output_tokens,
@@ -1095,6 +1262,42 @@ fn findMock(mocks: []const NamedMock, node_id: []const u8) ?NodeMock {
         if (std.mem.eql(u8, m.node, node_id)) return m.mock;
     }
     return null;
+}
+
+fn filterCases(
+    arena: Allocator,
+    cases: []const Case,
+    maybe_filter: ?[]const u8,
+) Allocator.Error![]const Case {
+    const needle = maybe_filter orelse return cases;
+    if (needle.len == 0) return cases;
+
+    var list: std.ArrayList(Case) = .empty;
+    for (cases) |c| {
+        if (std.mem.indexOf(u8, c.name, needle) != null) {
+            try list.append(arena, c);
+        }
+    }
+    return list.items;
+}
+
+fn hasSimulatedDuration(mocks: []const NamedMock) bool {
+    for (mocks) |m| {
+        if (m.mock.duration_ms != null) return true;
+    }
+    return false;
+}
+
+fn buildSimulatedDurationTable(
+    arena: Allocator,
+    wf: workflow.Workflow,
+    mocks: []const NamedMock,
+) Allocator.Error![]const ?u64 {
+    const table = try arena.alloc(?u64, wf.nodes.len);
+    for (wf.nodes, table) |node, *dst| {
+        dst.* = if (findMock(mocks, node.id)) |m| m.duration_ms else null;
+    }
+    return table;
 }
 
 fn mockedInEveryCase(suite: Suite, node_id: []const u8) bool {
@@ -1216,86 +1419,242 @@ const SuiteDecoder = struct {
         return f;
     }
 
-    fn oneCase(d: SuiteDecoder, source: *const yaml.Node) DecodeError!Case {
+    const RawMock = struct {
+        output_scalar: []const u8 = "",
+        output_json: ?std.json.Value = null,
+        failure: ?[]const u8 = null,
+        usage: Executor.Usage = .{},
+        duration_ms: ?u64 = null,
+
+        fn toPublic(rm: RawMock, arena: Allocator) Allocator.Error!NodeMock {
+            const out = if (rm.output_json) |jv|
+                try std.json.Stringify.valueAlloc(arena, jv, .{})
+            else
+                rm.output_scalar;
+            return .{
+                .output = out,
+                .failure = rm.failure,
+                .usage = rm.usage,
+                .duration_ms = rm.duration_ms,
+            };
+        }
+    };
+
+    const RawNamedMock = struct {
+        node: []const u8,
+        mock: RawMock,
+    };
+
+    const RawDefaults = struct {
+        line: usize = 1,
+        inputs: std.json.ObjectMap = .empty,
+        mocks: []const RawNamedMock = &.{},
+        expect: ?Expectation = null,
+
+        fn toPublic(rd: RawDefaults, arena: Allocator) Allocator.Error!SuiteDefaults {
+            const pub_mocks = try arena.alloc(NamedMock, rd.mocks.len);
+            for (rd.mocks, pub_mocks) |src, *dst| {
+                dst.* = .{
+                    .node = src.node,
+                    .mock = try src.mock.toPublic(arena),
+                };
+            }
+            return .{
+                .inputs = rd.inputs,
+                .mocks = pub_mocks,
+                .expect = rd.expect,
+            };
+        }
+    };
+
+    const RawCase = struct {
+        line: usize = 1,
+        name: []const u8,
+        description: []const u8 = "",
+        matrix: CaseMatrix = &.{},
+        inputs: std.json.ObjectMap = .empty,
+        mocks: []const RawNamedMock = &.{},
+        expect: ?Expectation = null,
+    };
+
+    const MatrixBinding = struct {
+        key: []const u8,
+        value: MatrixValue,
+    };
+
+    fn suiteDefaults(d: SuiteDecoder, source: *const yaml.Node) DecodeError!RawDefaults {
+        if (source.data != .mapping) {
+            return d.fail("line {d}: defaults must be a mapping", .{source.line});
+        }
+        var rd: RawDefaults = .{ .line = source.line };
+        const Field = enum { inputs, mocks, expect };
+        for (source.data.mapping) |entry| {
+            switch (std.meta.stringToEnum(Field, entry.key) orelse
+                return d.unknownField(entry, "defaults")) {
+                .inputs => {
+                    if (entry.node.value != .null) {
+                        if (entry.node.data != .mapping or entry.node.value != .object) {
+                            return d.fail("line {d}: defaults.inputs must be a mapping", .{entry.node.line});
+                        }
+                        rd.inputs = entry.node.value.object;
+                    }
+                },
+                .mocks => {
+                    if (entry.node.value != .null) {
+                        rd.mocks = try d.rawNodeMocks(entry.node);
+                    }
+                },
+                .expect => {
+                    if (entry.node.value != .null) {
+                        rd.expect = try d.expectation(entry.node);
+                    }
+                },
+            }
+        }
+        return rd;
+    }
+
+    fn oneRawCase(d: SuiteDecoder, source: *const yaml.Node) DecodeError!RawCase {
         if (source.data != .mapping) {
             return d.fail("line {d}: case must be a mapping", .{source.line});
         }
-        var c: Case = .{ .name = "" };
+        var rc: RawCase = .{ .line = source.line, .name = "" };
         var saw_name = false;
 
-        const Field = enum { name, description, inputs, mocks, expect };
+        const Field = enum { name, description, matrix, inputs, mocks, expect };
         for (source.data.mapping) |entry| {
             switch (std.meta.stringToEnum(Field, entry.key) orelse
                 return d.unknownField(entry, "case")) {
                 .name => {
-                    c.name = try d.nonEmptyString(entry.node, "case.name");
+                    rc.name = try d.nonEmptyString(entry.node, "case.name");
                     saw_name = true;
                 },
                 .description => {
-                    c.description = try d.string(entry.node, "case.description");
+                    rc.description = try d.string(entry.node, "case.description");
+                },
+                .matrix => {
+                    if (entry.node.value != .null) {
+                        rc.matrix = try d.caseMatrix(entry.node);
+                    }
                 },
                 .inputs => {
                     if (entry.node.value != .null) {
                         if (entry.node.data != .mapping or entry.node.value != .object) {
                             return d.fail("line {d}: case.inputs must be a mapping", .{entry.node.line});
                         }
-                        c.inputs = entry.node.value.object;
+                        rc.inputs = entry.node.value.object;
                     }
                 },
                 .mocks => {
                     if (entry.node.value != .null) {
-                        c.mocks = try d.nodeMocks(entry.node);
+                        rc.mocks = try d.rawNodeMocks(entry.node);
                     }
                 },
                 .expect => {
                     if (entry.node.value != .null) {
-                        c.expect = try d.expectation(entry.node);
+                        rc.expect = try d.expectation(entry.node);
                     }
                 },
             }
         }
 
-        if (!saw_name or c.name.len == 0) {
+        if (!saw_name or rc.name.len == 0) {
             return d.fail("line {d}: case requires a non-empty \"name\"", .{source.line});
         }
-        return c;
+        return rc;
     }
 
-    fn nodeMocks(d: SuiteDecoder, source: *const yaml.Node) DecodeError![]const NamedMock {
+    fn caseMatrix(d: SuiteDecoder, source: *const yaml.Node) DecodeError!CaseMatrix {
+        if (source.data != .mapping or source.data.mapping.len == 0) {
+            return d.fail("line {d}: case.matrix must be a non-empty mapping", .{source.line});
+        }
+        const entries = source.data.mapping;
+        const axes = try d.arena.alloc(MatrixAxis, entries.len);
+        var total_combos: usize = 1;
+
+        for (entries, axes) |entry, *dst_axis| {
+            const trimmed_key = std.mem.trim(u8, entry.key, &std.ascii.whitespace);
+            if (trimmed_key.len == 0 or trimmed_key.len != entry.key.len or
+                std.mem.indexOfAny(u8, entry.key, " \t\r\n{}") != null)
+            {
+                return d.fail(
+                    "line {d}: matrix axis name \"{s}\" must be a non-empty identifier without whitespace or braces",
+                    .{ entry.line, entry.key },
+                );
+            }
+            if (entry.node.data != .sequence or entry.node.data.sequence.len == 0) {
+                return d.fail(
+                    "line {d}: matrix axis \"{s}\" must be a non-empty list",
+                    .{ entry.node.line, entry.key },
+                );
+            }
+            const items = entry.node.data.sequence;
+            const vals = try d.arena.alloc(MatrixValue, items.len);
+            for (items, vals) |item, *dst_val| {
+                if (item.value == .null or item.data != .scalar) {
+                    return d.fail(
+                        "line {d}: matrix axis \"{s}\" values must be non-null scalars",
+                        .{ item.line, entry.key },
+                    );
+                }
+                dst_val.* = .{
+                    .scalar = item.data.scalar,
+                    .json = item.value,
+                };
+            }
+
+            const next_combos = std.math.mul(usize, total_combos, vals.len) catch return d.fail(
+                "line {d}: case.matrix exceeds maximum {d} combinations",
+                .{ source.line, max_matrix_combinations },
+            );
+            if (next_combos > max_matrix_combinations) {
+                return d.fail(
+                    "line {d}: case.matrix expands to {d} combinations (maximum {d})",
+                    .{ source.line, next_combos, max_matrix_combinations },
+                );
+            }
+            total_combos = next_combos;
+            dst_axis.* = .{ .key = entry.key, .values = vals };
+        }
+        return axes;
+    }
+
+    fn rawNodeMocks(d: SuiteDecoder, source: *const yaml.Node) DecodeError![]const RawNamedMock {
         if (source.data != .mapping) {
             return d.fail("line {d}: mocks must be a mapping", .{source.line});
         }
         const entries = source.data.mapping;
-        const list = try d.arena.alloc(NamedMock, entries.len);
+        const list = try d.arena.alloc(RawNamedMock, entries.len);
         for (entries, list) |entry, *dst| {
             if (std.mem.trim(u8, entry.key, &std.ascii.whitespace).len == 0) {
                 return d.fail("line {d}: mock node ID must be non-empty", .{entry.line});
             }
             dst.* = .{
                 .node = entry.key,
-                .mock = try d.oneMock(entry.key, entry.node),
+                .mock = try d.oneRawMock(entry.key, entry.node),
             };
         }
         return list;
     }
 
-    fn oneMock(d: SuiteDecoder, node_id: []const u8, source: *const yaml.Node) DecodeError!NodeMock {
+    fn oneRawMock(d: SuiteDecoder, node_id: []const u8, source: *const yaml.Node) DecodeError!RawMock {
         if (source.value == .null) {
             return d.fail("line {d}: mock for node \"{s}\" cannot be null", .{ source.line, node_id });
         }
         if (source.data == .scalar) {
-            return .{ .output = source.data.scalar };
+            return .{ .output_scalar = source.data.scalar };
         }
         if (source.data != .mapping) {
             return d.fail("line {d}: mock for node \"{s}\" must be a mapping or scalar", .{ source.line, node_id });
         }
 
-        var mock: NodeMock = .{};
+        var mock: RawMock = .{};
         var saw_output = false;
         var saw_failure = false;
         var saw_usage = false;
+        var saw_duration = false;
 
-        const Field = enum { output, failure, usage };
+        const Field = enum { output, failure, usage, duration_ms };
         for (source.data.mapping) |entry| {
             switch (std.meta.stringToEnum(Field, entry.key) orelse
                 return d.unknownField(entry, "mock")) {
@@ -1306,10 +1665,11 @@ const SuiteDecoder = struct {
                         return d.fail("line {d}: mock \"{s}\" output cannot be null", .{ entry.line, node_id });
                     }
                     saw_output = true;
-                    mock.output = if (entry.node.data == .scalar)
-                        entry.node.data.scalar
-                    else
-                        try std.json.Stringify.valueAlloc(d.arena, entry.node.value, .{});
+                    if (entry.node.data == .scalar) {
+                        mock.output_scalar = entry.node.data.scalar;
+                    } else {
+                        mock.output_json = entry.node.value;
+                    }
                 },
                 .failure => {
                     if (entry.node.value != .null) {
@@ -1323,14 +1683,20 @@ const SuiteDecoder = struct {
                         mock.usage = try d.mockUsage(entry.node);
                     }
                 },
+                .duration_ms => {
+                    if (entry.node.value != .null) {
+                        saw_duration = true;
+                        mock.duration_ms = try d.nonNegativeU64(entry.node, "mock.duration_ms");
+                    }
+                },
             }
         }
 
         if (saw_output and saw_failure) {
             return d.fail("line {d}: mock \"{s}\" cannot specify both \"output\" and \"failure\"", .{ source.line, node_id });
         }
-        if (!saw_output and !saw_failure and !saw_usage) {
-            return d.fail("line {d}: mock \"{s}\" must specify \"output\", \"failure\", or \"usage\"", .{ source.line, node_id });
+        if (!saw_output and !saw_failure and !saw_usage and !saw_duration) {
+            return d.fail("line {d}: mock \"{s}\" must specify \"output\", \"failure\", \"usage\", or \"duration_ms\"", .{ source.line, node_id });
         }
         return mock;
     }
@@ -1361,7 +1727,16 @@ const SuiteDecoder = struct {
         }
 
         var exp: Expectation = .{};
-        const Field = enum { succeeded, budget_exceeded, max_total_tokens, node_status, outputs };
+        const Field = enum {
+            succeeded,
+            budget_exceeded,
+            max_total_tokens,
+            max_duration_ms,
+            fallbacks_used,
+            node_status,
+            node_fallback,
+            outputs,
+        };
         for (source.data.mapping) |entry| {
             switch (std.meta.stringToEnum(Field, entry.key) orelse
                 return d.unknownField(entry, "expect")) {
@@ -1386,8 +1761,19 @@ const SuiteDecoder = struct {
                 .max_total_tokens => {
                     exp.max_total_tokens = try d.nonNegativeU64(entry.node, "expect.max_total_tokens");
                 },
+                .max_duration_ms => {
+                    exp.max_duration_ms = try d.nonNegativeU64(entry.node, "expect.max_duration_ms");
+                },
+                .fallbacks_used => {
+                    const v = try d.nonNegativeU64(entry.node, "expect.fallbacks_used");
+                    exp.fallbacks_used = std.math.cast(usize, v) orelse
+                        return d.fail("line {d}: expect.fallbacks_used out of range", .{entry.node.line});
+                },
                 .node_status => {
                     exp.node_status = try d.nodeStatusAssertions(entry.node);
+                },
+                .node_fallback => {
+                    exp.node_fallback = try d.nodeFallbackAssertions(entry.node);
                 },
                 .outputs => {
                     exp.outputs = try d.outputAssertions(entry.node);
@@ -1415,6 +1801,495 @@ const SuiteDecoder = struct {
             dst.* = .{ .node = entry.key, .status = status };
         }
         return out;
+    }
+
+    fn nodeFallbackAssertions(d: SuiteDecoder, source: *const yaml.Node) DecodeError![]const NodeFallbackAssertion {
+        if (source.data != .mapping or source.data.mapping.len == 0) {
+            return d.fail("line {d}: expect.node_fallback must be a non-empty mapping", .{source.line});
+        }
+        const entries = source.data.mapping;
+        const out = try d.arena.alloc(NodeFallbackAssertion, entries.len);
+        for (entries, out) |entry, *dst| {
+            if (std.mem.trim(u8, entry.key, &std.ascii.whitespace).len == 0) {
+                return d.fail("line {d}: expect.node_fallback node ID must be non-empty", .{entry.line});
+            }
+            if (entry.node.value != .bool) {
+                return d.fail(
+                    "line {d}: expect.node_fallback for \"{s}\" must be a boolean",
+                    .{ entry.node.line, entry.key },
+                );
+            }
+            dst.* = .{ .node = entry.key, .fallback_used = entry.node.value.bool };
+        }
+        return out;
+    }
+
+    fn expandRawCase(
+        d: SuiteDecoder,
+        defaults: RawDefaults,
+        rc: RawCase,
+        expanded: *std.ArrayList(Case),
+    ) DecodeError!void {
+        if (rc.matrix.len == 0) {
+            const c = try d.buildExpandedCase(defaults, rc, &.{});
+            try d.appendUniqueCase(rc.line, expanded, c);
+            return;
+        }
+
+        const dims = rc.matrix.len;
+        const indices = try d.arena.alloc(usize, dims);
+        @memset(indices, 0);
+        const bindings = try d.arena.alloc(MatrixBinding, dims);
+
+        while (true) {
+            for (rc.matrix, indices, bindings) |axis, idx, *b| {
+                b.* = .{
+                    .key = axis.key,
+                    .value = axis.values[idx],
+                };
+            }
+
+            const c = try d.buildExpandedCase(defaults, rc, bindings);
+            try d.appendUniqueCase(rc.line, expanded, c);
+
+            var pos: usize = dims;
+            while (pos > 0) {
+                pos -= 1;
+                indices[pos] += 1;
+                if (indices[pos] < rc.matrix[pos].values.len) break;
+                indices[pos] = 0;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn appendUniqueCase(
+        d: SuiteDecoder,
+        line: usize,
+        expanded: *std.ArrayList(Case),
+        c: Case,
+    ) DecodeError!void {
+        for (expanded.items) |prev| {
+            if (std.mem.eql(u8, prev.name, c.name)) {
+                return d.fail("line {d}: duplicate case name \"{s}\"", .{ line, c.name });
+            }
+        }
+        try expanded.append(d.arena, c);
+    }
+
+    fn buildExpandedCase(
+        d: SuiteDecoder,
+        defaults: RawDefaults,
+        rc: RawCase,
+        bindings: []const MatrixBinding,
+    ) DecodeError!Case {
+        var name_used_placeholder = false;
+        const sub_name = try d.substituteMatrixString(
+            rc.line,
+            rc.name,
+            rc.name,
+            bindings,
+            &name_used_placeholder,
+        );
+        const final_name = if (bindings.len > 0 and !name_used_placeholder) blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.appendSlice(d.arena, rc.name);
+            try buf.appendSlice(d.arena, " [");
+            for (bindings, 0..) |b, idx| {
+                if (idx > 0) try buf.appendSlice(d.arena, ", ");
+                try buf.print(d.arena, "{s}={s}", .{ b.key, b.value.scalar });
+            }
+            try buf.append(d.arena, ']');
+            break :blk buf.items;
+        } else sub_name;
+
+        if (std.mem.trim(u8, final_name, &std.ascii.whitespace).len == 0) {
+            return d.fail("line {d}: expanded case.name must be non-empty", .{rc.line});
+        }
+
+        const final_desc = try d.substituteMatrixString(
+            rc.line,
+            rc.name,
+            rc.description,
+            bindings,
+            null,
+        );
+
+        // Merge defaults.inputs beneath rc.inputs, then substitute matrix placeholders.
+        var merged_inputs: std.json.ObjectMap = .empty;
+        for (defaults.inputs.keys()) |k| {
+            const sub_v = try d.substituteMatrixJsonValue(rc.line, rc.name, defaults.inputs.get(k).?, bindings);
+            try merged_inputs.put(d.arena, k, sub_v);
+        }
+        for (rc.inputs.keys()) |k| {
+            const sub_v = try d.substituteMatrixJsonValue(rc.line, rc.name, rc.inputs.get(k).?, bindings);
+            try merged_inputs.put(d.arena, k, sub_v);
+        }
+
+        // Merge defaults.mocks beneath rc.mocks by node ID, then substitute & materialize.
+        var merged_raw_mocks: std.ArrayList(RawNamedMock) = .empty;
+        for (defaults.mocks) |dm| {
+            try merged_raw_mocks.append(d.arena, dm);
+        }
+        for (rc.mocks) |cm| {
+            var replaced = false;
+            for (merged_raw_mocks.items) |*existing| {
+                if (std.mem.eql(u8, existing.node, cm.node)) {
+                    existing.* = cm;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                try merged_raw_mocks.append(d.arena, cm);
+            }
+        }
+        const final_mocks = try d.arena.alloc(NamedMock, merged_raw_mocks.items.len);
+        for (merged_raw_mocks.items, final_mocks) |rm, *dst| {
+            dst.* = .{
+                .node = rm.node,
+                .mock = try d.materializeRawMock(rc.line, rc.name, rm.mock, bindings),
+            };
+        }
+
+        const merged_expect = try d.mergeAndSubstituteExpect(rc.line, rc.name, defaults.expect, rc.expect, bindings);
+
+        return .{
+            .name = final_name,
+            .description = final_desc,
+            .inputs = merged_inputs,
+            .mocks = final_mocks,
+            .expect = merged_expect,
+        };
+    }
+
+    fn materializeRawMock(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        rm: RawMock,
+        bindings: []const MatrixBinding,
+    ) DecodeError!NodeMock {
+        const out = if (rm.output_json) |jv| blk: {
+            const sub_jv = try d.substituteMatrixJsonValue(line, case_name, jv, bindings);
+            break :blk try std.json.Stringify.valueAlloc(d.arena, sub_jv, .{});
+        } else try d.substituteMatrixString(line, case_name, rm.output_scalar, bindings, null);
+
+        const failure = if (rm.failure) |f|
+            try d.substituteMatrixString(line, case_name, f, bindings, null)
+        else
+            null;
+
+        const model = if (rm.usage.model.len > 0)
+            try d.substituteMatrixString(line, case_name, rm.usage.model, bindings, null)
+        else
+            "";
+
+        return .{
+            .output = out,
+            .failure = failure,
+            .usage = .{
+                .model = model,
+                .input_tokens = rm.usage.input_tokens,
+                .output_tokens = rm.usage.output_tokens,
+            },
+            .duration_ms = rm.duration_ms,
+        };
+    }
+
+    fn mergeAndSubstituteExpect(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        def_opt: ?Expectation,
+        case_opt: ?Expectation,
+        bindings: []const MatrixBinding,
+    ) DecodeError!Expectation {
+        if (def_opt == null and case_opt == null) {
+            return .{ .succeeded = true };
+        }
+
+        const def_exp: Expectation = def_opt orelse .{};
+        const case_exp: Expectation = case_opt orelse .{};
+
+        var merged: Expectation = .{
+            .succeeded = case_exp.succeeded orelse def_exp.succeeded,
+            .budget_exceeded = case_exp.budget_exceeded orelse def_exp.budget_exceeded,
+            .max_total_tokens = case_exp.max_total_tokens orelse def_exp.max_total_tokens,
+            .max_duration_ms = case_exp.max_duration_ms orelse def_exp.max_duration_ms,
+            .fallbacks_used = case_exp.fallbacks_used orelse def_exp.fallbacks_used,
+        };
+
+        // Merge node_status by node ID (case overrides defaults).
+        var status_list: std.ArrayList(NodeStatusAssertion) = .empty;
+        for (def_exp.node_status) |ns| {
+            try status_list.append(d.arena, ns);
+        }
+        for (case_exp.node_status) |ns| {
+            var replaced = false;
+            for (status_list.items) |*existing| {
+                if (std.mem.eql(u8, existing.node, ns.node)) {
+                    existing.* = ns;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) try status_list.append(d.arena, ns);
+        }
+        merged.node_status = status_list.items;
+
+        // Merge node_fallback by node ID (case overrides defaults).
+        var fb_list: std.ArrayList(NodeFallbackAssertion) = .empty;
+        for (def_exp.node_fallback) |nf| {
+            try fb_list.append(d.arena, nf);
+        }
+        for (case_exp.node_fallback) |nf| {
+            var replaced = false;
+            for (fb_list.items) |*existing| {
+                if (std.mem.eql(u8, existing.node, nf.node)) {
+                    existing.* = nf;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) try fb_list.append(d.arena, nf);
+        }
+        merged.node_fallback = fb_list.items;
+
+        // Merge outputs by output name: case assertions for output X replace defaults assertions for output X.
+        var out_list: std.ArrayList(OutputAssertion) = .empty;
+        for (def_exp.outputs) |oa| {
+            var overridden = false;
+            for (case_exp.outputs) |coa| {
+                if (std.mem.eql(u8, coa.output, oa.output)) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                try out_list.append(d.arena, try d.substituteOutputAssertion(line, case_name, oa, bindings));
+            }
+        }
+        for (case_exp.outputs) |coa| {
+            try out_list.append(d.arena, try d.substituteOutputAssertion(line, case_name, coa, bindings));
+        }
+        merged.outputs = out_list.items;
+
+        if (merged.budget_exceeded) |be| {
+            switch (be) {
+                .flag => {},
+                .contains => |s| {
+                    merged.budget_exceeded = .{
+                        .contains = try d.substituteMatrixString(line, case_name, s, bindings, null),
+                    };
+                },
+            }
+        }
+
+        // When a case omits `expect:` and `defaults.expect` did not explicitly set `succeeded`
+        // (nor expect a budget trip), keep the standard default `succeeded = true`.
+        if (case_opt == null and merged.succeeded == null) {
+            const expects_budget_trip = if (merged.budget_exceeded) |be| switch (be) {
+                .flag => |b| b,
+                .contains => true,
+            } else false;
+            if (!expects_budget_trip) {
+                merged.succeeded = true;
+            }
+        }
+
+        return merged;
+    }
+
+    fn substituteOutputAssertion(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        oa: OutputAssertion,
+        bindings: []const MatrixBinding,
+    ) DecodeError!OutputAssertion {
+        const ptr: ?[]const u8 = if (oa.pointer) |p| blk: {
+            var used = false;
+            const sub_p = try d.substituteMatrixString(line, case_name, p, bindings, &used);
+            if (used and !workflow.validateJsonPointer(sub_p)) {
+                return d.fail(
+                    "line {d}: expect.outputs \"{s}\" pointer must be a valid RFC 6901 JSON pointer",
+                    .{ line, oa.output },
+                );
+            }
+            break :blk sub_p;
+        } else null;
+
+        const sub_op: workflow.WhenOp = switch (oa.op) {
+            .equals => |s| .{ .equals = try d.substituteMatrixString(line, case_name, s, bindings, null) },
+            .not_equals => |s| .{ .not_equals = try d.substituteMatrixString(line, case_name, s, bindings, null) },
+            .contains => |s| .{ .contains = try d.substituteMatrixString(line, case_name, s, bindings, null) },
+            .starts_with => |s| .{ .starts_with = try d.substituteMatrixString(line, case_name, s, bindings, null) },
+            .ends_with => |s| .{ .ends_with = try d.substituteMatrixString(line, case_name, s, bindings, null) },
+            .in => |items| blk: {
+                const sub_items = try d.arena.alloc([]const u8, items.len);
+                for (items, sub_items) |it, *dst| {
+                    dst.* = try d.substituteMatrixString(line, case_name, it, bindings, null);
+                }
+                break :blk .{ .in = sub_items };
+            },
+            .is_empty, .exists, .gt, .gte, .lt, .lte => oa.op,
+        };
+
+        return .{
+            .output = oa.output,
+            .pointer = ptr,
+            .op = sub_op,
+        };
+    }
+
+    fn substituteMatrixObjectMap(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        obj: std.json.ObjectMap,
+        bindings: []const MatrixBinding,
+    ) DecodeError!std.json.ObjectMap {
+        var out: std.json.ObjectMap = .empty;
+        for (obj.keys()) |k| {
+            const sub_k = try d.substituteMatrixString(line, case_name, k, bindings, null);
+            const sub_v = try d.substituteMatrixJsonValue(line, case_name, obj.get(k).?, bindings);
+            try out.put(d.arena, sub_k, sub_v);
+        }
+        return out;
+    }
+
+    fn substituteMatrixJsonValue(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        val: std.json.Value,
+        bindings: []const MatrixBinding,
+    ) DecodeError!std.json.Value {
+        return switch (val) {
+            .null, .bool, .integer, .float, .number_string => val,
+            .string => |s| blk: {
+                if (s.len >= 4 and std.mem.startsWith(u8, s, "{{") and std.mem.endsWith(u8, s, "}}")) {
+                    if (std.mem.indexOfPos(u8, s, 2, "}}")) |close| {
+                        if (close == s.len - 2) {
+                            const expr = std.mem.trim(u8, s[2..close], &std.ascii.whitespace);
+                            if (std.mem.eql(u8, expr, "matrix") or std.mem.eql(u8, expr, "matrix.")) {
+                                return d.fail(
+                                    "line {d}: case \"{s}\" has invalid matrix placeholder \"{{{{{s}}}}}\"",
+                                    .{ line, case_name, expr },
+                                );
+                            }
+                            if (std.mem.startsWith(u8, expr, "matrix.")) {
+                                const axis = std.mem.trim(u8, expr["matrix.".len..], &std.ascii.whitespace);
+                                if (axis.len == 0) {
+                                    return d.fail(
+                                        "line {d}: case \"{s}\" has empty matrix axis in placeholder",
+                                        .{ line, case_name },
+                                    );
+                                }
+                                const mv = findBinding(bindings, axis) orelse {
+                                    if (bindings.len == 0) {
+                                        return d.fail(
+                                            "line {d}: case \"{s}\" references \"{{{{matrix.{s}}}}}\" without a matrix",
+                                            .{ line, case_name, axis },
+                                        );
+                                    }
+                                    return d.fail(
+                                        "line {d}: case \"{s}\" references unknown matrix axis \"{s}\"",
+                                        .{ line, case_name, axis },
+                                    );
+                                };
+                                break :blk mv.json;
+                            }
+                        }
+                    }
+                }
+                break :blk .{ .string = try d.substituteMatrixString(line, case_name, s, bindings, null) };
+            },
+            .array => |arr| blk: {
+                var new_arr: std.json.Array = .init(d.arena);
+                try new_arr.ensureTotalCapacity(arr.items.len);
+                for (arr.items) |item| {
+                    new_arr.appendAssumeCapacity(try d.substituteMatrixJsonValue(line, case_name, item, bindings));
+                }
+                break :blk .{ .array = new_arr };
+            },
+            .object => |obj| .{ .object = try d.substituteMatrixObjectMap(line, case_name, obj, bindings) },
+        };
+    }
+
+    fn substituteMatrixString(
+        d: SuiteDecoder,
+        line: usize,
+        case_name: []const u8,
+        src: []const u8,
+        bindings: []const MatrixBinding,
+        saw_matrix_placeholder: ?*bool,
+    ) DecodeError![]const u8 {
+        if (std.mem.indexOf(u8, src, "{{") == null) return src;
+
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < src.len) {
+            if (i + 1 < src.len and src[i] == '{' and src[i + 1] == '{') {
+                if (std.mem.indexOfPos(u8, src, i + 2, "}}")) |close| {
+                    const expr = std.mem.trim(u8, src[i + 2 .. close], &std.ascii.whitespace);
+                    if (std.mem.eql(u8, expr, "matrix") or std.mem.eql(u8, expr, "matrix.")) {
+                        return d.fail(
+                            "line {d}: case \"{s}\" has invalid matrix placeholder \"{{{{{s}}}}}\"",
+                            .{ line, case_name, expr },
+                        );
+                    }
+                    if (std.mem.startsWith(u8, expr, "matrix.")) {
+                        const axis = std.mem.trim(u8, expr["matrix.".len..], &std.ascii.whitespace);
+                        if (axis.len == 0) {
+                            return d.fail(
+                                "line {d}: case \"{s}\" has empty matrix axis in placeholder",
+                                .{ line, case_name },
+                            );
+                        }
+                        const mv = findBinding(bindings, axis) orelse {
+                            if (bindings.len == 0) {
+                                return d.fail(
+                                    "line {d}: case \"{s}\" references \"{{{{matrix.{s}}}}}\" without a matrix",
+                                    .{ line, case_name, axis },
+                                );
+                            }
+                            return d.fail(
+                                "line {d}: case \"{s}\" references unknown matrix axis \"{s}\"",
+                                .{ line, case_name, axis },
+                            );
+                        };
+                        if (saw_matrix_placeholder) |flag| flag.* = true;
+                        try out.appendSlice(d.arena, mv.scalar);
+                        i = close + 2;
+                        continue;
+                    }
+                    try out.appendSlice(d.arena, src[i .. close + 2]);
+                    i = close + 2;
+                    continue;
+                } else {
+                    const rest = std.mem.trimStart(u8, src[i + 2 ..], &std.ascii.whitespace);
+                    if (std.mem.startsWith(u8, rest, "matrix")) {
+                        return d.fail(
+                            "line {d}: case \"{s}\" has unclosed \"{{{{matrix...\" placeholder",
+                            .{ line, case_name },
+                        );
+                    }
+                }
+            }
+            try out.append(d.arena, src[i]);
+            i += 1;
+        }
+        return out.items;
+    }
+
+    fn findBinding(bindings: []const MatrixBinding, key: []const u8) ?MatrixValue {
+        for (bindings) |b| {
+            if (std.mem.eql(u8, b.key, key)) return b.value;
+        }
+        return null;
     }
 
     fn outputAssertions(d: SuiteDecoder, source: *const yaml.Node) DecodeError![]const OutputAssertion {
@@ -2118,4 +2993,323 @@ test "expect.outputs evaluates starts_with, ends_with, and is_empty predicates" 
     const rep = try runPortable(a, wf, suite, &diag);
     try testing.expect(rep.passed);
     try testing.expectEqual(@as(usize, 1), rep.passed_cases);
+}
+
+test "parseSuite expands defaults and Cartesian matrix sweeps and rejects invalid matrices or collisions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const suite = try parseSuite(a,
+        \\name: matrix-defaults-suite
+        \\defaults:
+        \\  inputs:
+        \\    region: "eu"
+        \\    min_score: 0.5
+        \\  mocks:
+        \\    fetch_docs: "default-docs"
+        \\    synth:
+        \\      output: "default-synth"
+        \\      duration_ms: 15
+        \\  expect:
+        \\    succeeded: true
+        \\    max_duration_ms: 100
+        \\    fallbacks_used: 0
+        \\    node_status:
+        \\      fetch_docs: succeeded
+        \\    node_fallback:
+        \\      synth: false
+        \\    outputs:
+        \\      region_out: "eu"
+        \\      summary: "base"
+        \\cases:
+        \\  - name: sweep
+        \\    matrix:
+        \\      tier: [pro, free]
+        \\      min_score: [0.6, 0.9]
+        \\    inputs:
+        \\      min_score: "{{matrix.min_score}}"
+        \\      label: "tier={{matrix.tier}}"
+        \\    mocks:
+        \\      synth:
+        \\        output:
+        \\          tier: "{{matrix.tier}}"
+        \\          threshold: "{{matrix.min_score}}"
+        \\        duration_ms: 25
+        \\    expect:
+        \\      outputs:
+        \\        summary:
+        \\          contains: "{{matrix.tier}}"
+        \\  - name: "custom-{{matrix.mode}}"
+        \\    matrix:
+        \\      mode: [fast, safe]
+        \\    expect:
+        \\      fallbacks_used: 1
+        \\      node_fallback:
+        \\        synth: true
+    , &diag);
+
+    try testing.expectEqual(@as(usize, 6), suite.cases.len);
+    // Deterministic row-major Cartesian expansion with auto-suffixed names:
+    try testing.expectEqualStrings("sweep [tier=pro, min_score=0.6]", suite.cases[0].name);
+    try testing.expectEqualStrings("sweep [tier=pro, min_score=0.9]", suite.cases[1].name);
+    try testing.expectEqualStrings("sweep [tier=free, min_score=0.6]", suite.cases[2].name);
+    try testing.expectEqualStrings("sweep [tier=free, min_score=0.9]", suite.cases[3].name);
+    // Explicit `{{matrix.*}}` in name avoids auto-suffix:
+    try testing.expectEqualStrings("custom-fast", suite.cases[4].name);
+    try testing.expectEqualStrings("custom-safe", suite.cases[5].name);
+
+    // Defaults inherited + overridden accurately:
+    try testing.expectEqualStrings("eu", suite.cases[0].inputs.get("region").?.string);
+    try testing.expectApproxEqAbs(@as(f64, 0.6), suite.cases[0].inputs.get("min_score").?.float, 1e-9);
+    try testing.expectEqualStrings("tier=pro", suite.cases[0].inputs.get("label").?.string);
+    try testing.expectEqual(@as(usize, 2), suite.cases[0].mocks.len);
+    try testing.expectEqualStrings("default-docs", findMock(suite.cases[0].mocks, "fetch_docs").?.output);
+    try testing.expectEqual(@as(u64, 25), findMock(suite.cases[0].mocks, "synth").?.duration_ms.?);
+    // Structured JSON mock output preserved float scalar type from matrix:
+    const synth_json = try std.json.parseFromSliceLeaky(std.json.Value, a, findMock(suite.cases[0].mocks, "synth").?.output, .{});
+    try testing.expectEqualStrings("pro", synth_json.object.get("tier").?.string);
+    try testing.expectApproxEqAbs(@as(f64, 0.6), synth_json.object.get("threshold").?.float, 1e-9);
+
+    // Expect outputs merged by output key (`region_out` kept from defaults, `summary` replaced by case):
+    try testing.expectEqual(@as(usize, 2), suite.cases[0].expect.outputs.len);
+    try testing.expectEqualStrings("region_out", suite.cases[0].expect.outputs[0].output);
+    try testing.expectEqualStrings("summary", suite.cases[0].expect.outputs[1].output);
+    try testing.expectEqual(@as(u64, 100), suite.cases[0].expect.max_duration_ms.?);
+    try testing.expectEqual(@as(usize, 0), suite.cases[0].expect.fallbacks_used.?);
+    try testing.expectEqual(@as(usize, 1), suite.cases[4].expect.fallbacks_used.?);
+    try testing.expectEqual(true, suite.cases[4].expect.node_fallback[0].fallback_used);
+
+    // Reject unknown matrix axis placeholder
+    try testing.expectError(error.InvalidSuite, parseSuite(a,
+        \\cases:
+        \\  - name: bad-axis
+        \\    matrix:
+        \\      a: [1, 2]
+        \\    inputs:
+        \\      x: "{{matrix.missing}}"
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "unknown matrix axis \"missing\"") != null);
+
+    // Reject matrix placeholder when case has no matrix
+    try testing.expectError(error.InvalidSuite, parseSuite(a,
+        \\cases:
+        \\  - name: no-matrix
+        \\    mocks:
+        \\      n1: "{{matrix.a}}"
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "without a matrix") != null);
+
+    // Reject > 256 Cartesian combinations upfront
+    try testing.expectError(error.InvalidSuite, parseSuite(a,
+        \\cases:
+        \\  - name: huge
+        \\    matrix:
+        \\      a: [1, 2, 3, 4, 5, 6, 7, 8]
+        \\      b: [1, 2, 3, 4, 5, 6, 7, 8]
+        \\      c: [1, 2, 3, 4, 5]
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "320 combinations (maximum 256)") != null);
+
+    // Reject duplicate expanded case names when templated name omits a second axis
+    try testing.expectError(error.InvalidSuite, parseSuite(a,
+        \\cases:
+        \\  - name: "only-{{matrix.a}}"
+        \\    matrix:
+        \\      a: [x]
+        \\      b: [1, 2]
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "duplicate case name \"only-x\"") != null);
+
+    // Reject collision between auto-suffixed matrix case name and explicit case name
+    try testing.expectError(error.InvalidSuite, parseSuite(a,
+        \\cases:
+        \\  - name: "collide [k=v]"
+        \\  - name: collide
+        \\    matrix:
+        \\      k: [v]
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "duplicate case name \"collide [k=v]\"") != null);
+}
+
+test "runNativeOptions and runPortableOptions match on extract+map, on_error fallback, simulated duration_ms budget, and filter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf_yaml =
+        \\name: resilient-extract-map-test
+        \\budget:
+        \\  max_duration_ms: 200
+        \\inputs:
+        \\  min_score:
+        \\    type: number
+        \\    default: 0.5
+        \\outputs:
+        \\  bullets:
+        \\    node: format_items
+        \\    default: "TIMEOUT"
+        \\nodes:
+        \\  - id: ask_llm
+        \\    type: llm
+        \\    retry:
+        \\      max_attempts: 2
+        \\      backoff_ms: 20
+        \\    on_error:
+        \\      policy: fallback
+        \\      fallback: '```json\n[{"title":"Fallback Doc","score":0.95},{"title":"Low","score":0.1}]\n```'
+        \\    with:
+        \\      provider: openai
+        \\      model: gpt-4o-mini
+        \\      prompt: "List items"
+        \\  - id: pull_json
+        \\    type: extract
+        \\    depends_on: [ask_llm]
+        \\    with:
+        \\      from: ask_llm
+        \\      mode: json
+        \\  - id: format_items
+        \\    type: map
+        \\    depends_on: [pull_json]
+        \\    with:
+        \\      from: pull_json
+        \\      where:
+        \\        pointer: /score
+        \\        gte: 0.5
+        \\      sort_by:
+        \\        pointer: /score
+        \\        order: desc
+        \\      template: "- {{item.title}}"
+        \\      join_separator: "\n"
+    ;
+
+    const suite_yaml =
+        \\name: resilient-matrix
+        \\defaults:
+        \\  expect:
+        \\    succeeded: true
+        \\    budget_exceeded: false
+        \\    max_duration_ms: 150
+        \\cases:
+        \\  - name: prose-extract
+        \\    matrix:
+        \\      doc: ["Alpha", "Beta"]
+        \\    mocks:
+        \\      ask_llm:
+        \\        output: "Here is your JSON:\n```json\n[{\"title\":\"{{matrix.doc}}\",\"score\":0.88},{\"title\":\"Noise\",\"score\":0.2}]\n```\nDone!"
+        \\        duration_ms: 40
+        \\    expect:
+        \\      fallbacks_used: 0
+        \\      node_fallback:
+        \\        ask_llm: false
+        \\      outputs:
+        \\        bullets: "- {{matrix.doc}}"
+        \\  - name: llm-outage-recovers-via-fallback
+        \\    mocks:
+        \\      ask_llm:
+        \\        failure: "upstream 503"
+        \\        duration_ms: 30
+        \\    expect:
+        \\      fallbacks_used: 1
+        \\      max_duration_ms: 100
+        \\      node_status:
+        \\        ask_llm: succeeded
+        \\        format_items: succeeded
+        \\      node_fallback:
+        \\        ask_llm: true
+        \\      outputs:
+        \\        bullets: "- Fallback Doc"
+        \\  - name: simulated-deadline-trip
+        \\    mocks:
+        \\      ask_llm:
+        \\        failure: "slow timeout"
+        \\        duration_ms: 120
+        \\    expect:
+        \\      succeeded: false
+        \\      budget_exceeded: "max_duration_ms"
+        \\      max_duration_ms: 300
+        \\      fallbacks_used: 0
+        \\      node_status:
+        \\        ask_llm: failed
+        \\        pull_json: skipped
+        \\        format_items: skipped
+        \\      node_fallback:
+        \\        ask_llm: false
+    ;
+
+    const wf = try workflow.parse(a, wf_yaml, &diag);
+    const suite = try parseSuite(a, suite_yaml, &diag);
+
+    var sink_buf: [256]u8 = undefined;
+    var null_writer: Io.Writer = .fixed(&sink_buf);
+    var logger: Logger = .{ .writer = &null_writer };
+    const engine: Engine = .{
+        .executors = test_executors,
+        .concurrency = 4,
+        .logger = &logger,
+    };
+
+    const native_rep = try runNativeOptions(a, testing.io, engine, wf, suite, .{}, &diag);
+    const portable_rep = try runPortableOptions(a, wf, suite, .{}, &diag);
+
+    try testing.expect(native_rep.passed);
+    try testing.expectEqual(@as(usize, 4), native_rep.total_cases);
+    try testing.expectEqual(@as(usize, 4), native_rep.passed_cases);
+    try testing.expectEqual(@as(usize, 1), native_rep.fallbacks_used);
+
+    // Verify native vs portable parity across every expanded case
+    try testing.expectEqual(native_rep.passed, portable_rep.passed);
+    try testing.expectEqual(native_rep.total_cases, portable_rep.total_cases);
+    try testing.expectEqual(native_rep.fallbacks_used, portable_rep.fallbacks_used);
+    for (native_rep.cases, portable_rep.cases) |nc, pc| {
+        try testing.expectEqualStrings(nc.name, pc.name);
+        try testing.expectEqual(nc.passed, pc.passed);
+        try testing.expectEqual(nc.succeeded, pc.succeeded);
+        try testing.expectEqual(nc.fallbacks_used, pc.fallbacks_used);
+        try testing.expectEqual(nc.duration_us, pc.duration_us);
+        try testing.expectEqual(nc.budget_exceeded != null, pc.budget_exceeded != null);
+        try testing.expectEqual(nc.outputs.len, pc.outputs.len);
+        for (nc.outputs, pc.outputs) |no, po| {
+            try testing.expectEqualStrings(no.name, po.name);
+            try testing.expectEqualStrings(no.value, po.value);
+        }
+    }
+    // Check simulated retry + attempt duration math:
+    // Case 2 (`llm-outage-recovers-via-fallback`): attempt 1 (30ms) + retry backoff (20ms) + attempt 2 (30ms) = 80ms = 80_000us!
+    try testing.expectEqual(@as(u64, 80_000), native_rep.cases[2].duration_us);
+    try testing.expect(native_rep.cases[2].results[0].fallback_used);
+
+    // Substring filter selects only matching expanded case(s)
+    const filtered_rep = try runPortableOptions(a, wf, suite, .{ .filter = "doc=Beta" }, &diag);
+    try testing.expect(filtered_rep.passed);
+    try testing.expectEqual(@as(usize, 1), filtered_rep.total_cases);
+    try testing.expectEqualStrings("prose-extract [doc=Beta]", filtered_rep.cases[0].name);
+
+    // Zero-match filter returns passed: true, total_cases: 0 cleanly
+    const empty_rep = try runNativeOptions(a, testing.io, engine, wf, suite, .{ .filter = "no-such-case-xyz" }, &diag);
+    try testing.expect(empty_rep.passed);
+    try testing.expectEqual(@as(usize, 0), empty_rep.total_cases);
+    const empty_txt = try render(a, empty_rep, .text);
+    try testing.expect(std.mem.indexOf(u8, empty_txt, "(no cases matched filter)") != null);
+
+    // Upfront full-suite validation still rejects invalid unfiltered cases even when filtered out!
+    const bad_suite = try parseSuite(a,
+        \\cases:
+        \\  - name: keep-me
+        \\    mocks:
+        \\      ask_llm: '[{"title":"Ok","score":0.9}]'
+        \\  - name: broken-case
+        \\    mocks:
+        \\      ask_llm: '[{"title":"Ok","score":0.9}]'
+        \\    expect:
+        \\      node_fallback:
+        \\        nonexistent_node: true
+    , &diag);
+    try testing.expectError(
+        error.InvalidSuite,
+        runPortableOptions(a, wf, bad_suite, .{ .filter = "keep-me" }, &diag),
+    );
+    try testing.expect(std.mem.indexOf(u8, diag, "expect.node_fallback references unknown node \"nonexistent_node\"") != null);
 }

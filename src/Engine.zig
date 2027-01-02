@@ -43,6 +43,9 @@ pub const RunOptions = struct {
     trace: ?*Trace = null,
     /// Single-owner content-addressed memoization store mutated solely on the scheduler task.
     cache: ?*Cache = null,
+    /// Optional deterministic per-node simulated latency (in ms) indexed by `wf.nodes`,
+    /// used by `eval_runner` to advance critical-path simulated elapsed time without sleeps.
+    simulated_node_duration_ms: ?[]const ?u64 = null,
 };
 
 pub const Error = error{ InvalidWorkflow, InvalidCheckpoint, OutOfMemory };
@@ -168,10 +171,12 @@ pub fn runOptions(
     var events: Io.Queue(EngineEvent) = .init(try arena.alloc(EngineEvent, wf.nodes.len + 1));
     var tasks: Io.Group = .init;
     defer tasks.cancel(io);
-    if (wf.budget) |b| {
-        if (b.max_duration_ms) |limit_ms| {
-            if (scheduler.budget_exceeded == null) {
-                if (tasks.concurrent(io, waitDeadlineTimer, .{ io, &events, limit_ms })) |_| {} else |_| {}
+    if (options.simulated_node_duration_ms == null) {
+        if (wf.budget) |b| {
+            if (b.max_duration_ms) |limit_ms| {
+                if (scheduler.budget_exceeded == null) {
+                    if (tasks.concurrent(io, waitDeadlineTimer, .{ io, &events, limit_ms })) |_| {} else |_| {}
+                }
             }
         }
     }
@@ -301,7 +306,12 @@ pub fn runOptions(
                 defer completion.task_arena.deinit();
                 const owned = try cloneOutcome(arena, completion.outcome);
                 const node = wf.nodes[completion.index];
-                try scheduler.noteElapsedMs(arena, elapsedUs(io, run_start) / 1000);
+                if (options.simulated_node_duration_ms) |sim_durs| {
+                    const sim_ms: u64 = if (completion.index < sim_durs.len) (sim_durs[completion.index] orelse 0) else 0;
+                    try scheduler.noteSimulatedAttemptMs(arena, completion.index, sim_ms);
+                } else {
+                    try scheduler.noteElapsedMs(arena, elapsedUs(io, run_start) / 1000);
+                }
                 const step_completion = try scheduler.completeOutcome(arena, completion.index, owned);
                 if (!budget_logged) {
                     if (scheduler.budget_exceeded) |reason| {
@@ -393,7 +403,23 @@ pub fn runOptions(
                             .@"error" = r.reason,
                         });
                         const backoff_start_us = elapsedUs(io, run_start);
-                        if (r.delay_ms == 0) {
+                        if (options.simulated_node_duration_ms != null) {
+                            scheduler.noteSimulatedRetryDelayMs(r.index, r.delay_ms);
+                            if (options.trace) |tr| {
+                                try tr.recordRetryBackoff(
+                                    arena,
+                                    r.index,
+                                    r.node,
+                                    node.type,
+                                    completion.attempt,
+                                    r.delay_ms,
+                                    backoff_start_us,
+                                    @max(@as(u64, 1), r.delay_ms *| 1000),
+                                    r.reason,
+                                );
+                            }
+                            _ = try scheduler.releaseRetry(arena, r.index);
+                        } else if (r.delay_ms == 0) {
                             if (options.trace) |tr| {
                                 try tr.recordRetryBackoff(
                                     arena,
@@ -453,6 +479,12 @@ pub fn runOptions(
         }
     }
 
+    if (options.simulated_node_duration_ms == null and scheduler.budget_exceeded == null) {
+        if (wf.budget == null or wf.budget.?.max_duration_ms == null) {
+            const final_ms = elapsedUs(io, run_start) / 1000;
+            if (final_ms > scheduler.elapsed_ms) scheduler.elapsed_ms = final_ms;
+        }
+    }
     const report = try scheduler.finish(arena);
     if (options.trace) |tr| {
         const end_us = elapsedUs(io, run_start);
