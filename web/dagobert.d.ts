@@ -264,14 +264,22 @@ export interface PlanOptions {
 }
 
 /** Built-in node types that execute zero-hop inside `dagobert.wasm` without workers. */
-export type PortableNodeType = "template" | "json" | "guard" | "coalesce" | "rank" | "switch" | "chunk";
+export type PortableNodeType =
+  | "template"
+  | "json"
+  | "guard"
+  | "coalesce"
+  | "rank"
+  | "switch"
+  | "chunk"
+  | "aggregate";
 
 export interface RunOptions {
   pool?: WorkerPool;
   handlers?: Record<string, NodeHandler>;
   inputs?: Record<string, unknown>;
   concurrency?: number;
-  /** Override which portable built-ins (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`) run locally in WASM. */
+  /** Override which portable built-ins (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`) run locally in WASM. */
   localTypes?: string[];
   capabilities?: string[];
   resumeFrom?: NodeResult[];

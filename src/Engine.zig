@@ -1793,3 +1793,121 @@ test "chains portable chunk into rank candidates_from and template" {
     try testing.expect(rep.succeeded());
     try testing.expect(std.mem.indexOf(u8, rep.outputs[0].value, "Token Budgets") != null);
 }
+
+test "combines parallel rank branches into aggregate flatten, stats, and numeric when routing" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const chunk_exec = @import("executor/chunk.zig");
+    const rank_exec = @import("executor/rank.zig");
+    const aggregate_exec = @import("executor/aggregate.zig");
+    const coalesce_exec = @import("executor/coalesce.zig");
+
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "chunk", chunk_exec.executor },
+            .{ "rank", rank_exec.executor },
+            .{ "aggregate", aggregate_exec.executor },
+            .{ "coalesce", coalesce_exec.executor },
+            .{ "template", template_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 4, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: hybrid-rank-aggregate
+        \\inputs:
+        \\  query: { type: string, default: "recursive JSON schema validation" }
+        \\nodes:
+        \\  - id: chunks
+        \\    type: chunk
+        \\    with:
+        \\      strategy: markdown
+        \\      max_chars: 120
+        \\      text: |
+        \\        # Guard Schema
+        \\        Recursive JSON schema validation checks nested objects and bounds.
+        \\
+        \\        # Worker Transport
+        \\        WebSocket frames stream submit and result envelopes.
+        \\
+        \\        # Numeric Routing
+        \\        Finite thresholds gate downstream DAG branches cleanly.
+        \\  - id: bm25_hits
+        \\    type: rank
+        \\    depends_on: [chunks]
+        \\    with:
+        \\      metric: bm25
+        \\      query: "{{inputs.query}}"
+        \\      candidates_from: chunks
+        \\      top_k: 2
+        \\  - id: jaccard_hits
+        \\    type: rank
+        \\    depends_on: [chunks]
+        \\    with:
+        \\      metric: jaccard
+        \\      query: "{{inputs.query}}"
+        \\      candidates_from: chunks
+        \\      top_k: 2
+        \\  - id: merged
+        \\    type: aggregate
+        \\    depends_on: [bm25_hits, jaccard_hits]
+        \\    with:
+        \\      op: flatten
+        \\      sources: [bm25_hits, jaccard_hits]
+        \\      dedupe_pointer: /id
+        \\      limit: 3
+        \\  - id: score_stats
+        \\    type: aggregate
+        \\    depends_on: [merged]
+        \\    with:
+        \\      op: stats
+        \\      from: merged
+        \\      value_pointer: /score
+        \\  - id: confident
+        \\    type: template
+        \\    depends_on: [merged, score_stats]
+        \\    when:
+        \\      node: score_stats
+        \\      pointer: /max
+        \\      gte: 0.25
+        \\    with:
+        \\      template: "CONFIDENT:{{score_stats}}"
+        \\  - id: fallback
+        \\    type: template
+        \\    depends_on: [score_stats]
+        \\    when:
+        \\      node: score_stats
+        \\      pointer: /max
+        \\      lt: 0.25
+        \\    with:
+        \\      template: "FALLBACK:{{score_stats}}"
+        \\  - id: route
+        \\    type: coalesce
+        \\    depends_on: [confident, fallback]
+        \\    join: any
+        \\outputs:
+        \\  decision: route
+        \\  deduped_count:
+        \\    node: score_stats
+        \\    pointer: /count
+    , &diag);
+
+    const rep = try engine.run(a, io, wf, &diag);
+    try testing.expect(rep.succeeded());
+    try testing.expect(std.mem.startsWith(u8, rep.outputs[0].value, "CONFIDENT:"));
+
+    // Unrelated query yields max score 0.0 < 0.25 -> routes to fallback branch.
+    var miss_in: std.json.ObjectMap = .empty;
+    try miss_in.put(a, "query", .{ .string = "quantum superconductivity" });
+    const rep_miss = try engine.runOptions(a, io, wf, .{ .inputs = miss_in }, &diag);
+    try testing.expect(rep_miss.succeeded());
+    try testing.expect(std.mem.startsWith(u8, rep_miss.outputs[0].value, "FALLBACK:"));
+}

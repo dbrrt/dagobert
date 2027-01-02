@@ -1,7 +1,8 @@
 //! WebAssembly C-ABI and linear-memory session interface for browser runtimes.
 //!
 //! Exposes instant client-side workflow validation, zero-hop in-WASM execution
-//! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`),
+//! for portable node types (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`,
+//! `chunk`, `aggregate`),
 //! and step-driven generation of worker `submit` / `cancel` frames for remote
 //! WebSocket or local browser Web Workers.
 
@@ -16,6 +17,7 @@ const protocol = @import("protocol.zig");
 const Scheduler = @import("Scheduler.zig");
 const Trace = @import("Trace.zig");
 const workflow = @import("workflow.zig");
+const aggregate_exec = @import("executor/aggregate.zig");
 const chunk_exec = @import("executor/chunk.zig");
 const coalesce_exec = @import("executor/coalesce.zig");
 const embed_exec = @import("executor/embed.zig");
@@ -94,7 +96,8 @@ fn isPortableBuiltin(node_type: []const u8) bool {
         std.mem.eql(u8, node_type, "coalesce") or
         std.mem.eql(u8, node_type, "rank") or
         std.mem.eql(u8, node_type, "switch") or
-        std.mem.eql(u8, node_type, "chunk");
+        std.mem.eql(u8, node_type, "chunk") or
+        std.mem.eql(u8, node_type, "aggregate");
 }
 
 const BuiltinCheck = union(enum) {
@@ -110,6 +113,7 @@ fn validateBuiltinConfig(arena: Allocator, node_type: []const u8, with: std.json
     if (std.mem.eql(u8, node_type, "rank")) return .{ .checked = try rank_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "switch")) return .{ .checked = try switch_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "chunk")) return .{ .checked = try chunk_exec.validateConfig(arena, with) };
+    if (std.mem.eql(u8, node_type, "aggregate")) return .{ .checked = try aggregate_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "http")) return .{ .checked = try http_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "embed")) return .{ .checked = try embed_exec.validateConfig(arena, with) };
     if (std.mem.eql(u8, node_type, "llm")) return .{ .checked = try llm_exec.validateConfig(arena, with) };
@@ -124,6 +128,7 @@ fn validateBuiltinReferences(arena: Allocator, node_type: []const u8, with: std.
     if (std.mem.eql(u8, node_type, "rank")) return rank_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "http")) return http_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "embed")) return embed_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "llm")) return llm_exec.validateConfigReferences(arena, with, refs);
@@ -150,6 +155,7 @@ fn evalPortable(arena: Allocator, node_type: []const u8, req: Executor.Request) 
     if (std.mem.eql(u8, node_type, "rank")) return rank_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.eval(arena, req);
     if (std.mem.eql(u8, node_type, "chunk")) return chunk_exec.eval(arena, req);
+    if (std.mem.eql(u8, node_type, "aggregate")) return aggregate_exec.eval(arena, req);
     unreachable;
 }
 
@@ -228,7 +234,7 @@ fn validateWorkflowForWasm(
     return graph;
 }
 
-const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk" };
+const default_local_types: []const []const u8 = &.{ "template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate" };
 
 pub export fn dagobert_abi_version() u32 {
     return protocol.protocol_version;
@@ -2223,4 +2229,86 @@ test "wasm executes zero-hop chunk into rank without workers" {
     const outs = rep.object.get("outputs").?.object;
     try testing.expectEqualStrings("Guardrails", outs.get("top_heading").?.string);
     try testing.expectEqualStrings("chunk-1", outs.get("top_id").?.string);
+}
+
+test "wasm executes zero-hop aggregate flatten, stats, and vote" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bad_agg_yaml =
+        \\name: bad-agg-no-deps
+        \\nodes:
+        \\  - id: agg
+        \\    type: aggregate
+        \\    with:
+        \\      op: collect
+    ;
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(bad_agg_yaml.ptr, bad_agg_yaml.len, null, 0));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "depends_on") != null);
+
+    const yaml_src =
+        \\name: wasm-aggregate
+        \\nodes:
+        \\  - id: r1
+        \\    type: template
+        \\    with:
+        \\      template: '[{"id":"d1","score":0.8},{"id":"d2","score":0.6}]'
+        \\  - id: r2
+        \\    type: template
+        \\    with:
+        \\      template: '[{"id":"d2","score":0.4},{"id":"d3","score":0.4}]'
+        \\  - id: flat
+        \\    type: aggregate
+        \\    depends_on: [r1, r2]
+        \\    with:
+        \\      op: flatten
+        \\      sources: [r1, r2]
+        \\      dedupe_pointer: /id
+        \\  - id: stats
+        \\    type: aggregate
+        \\    depends_on: [flat]
+        \\    with:
+        \\      op: stats
+        \\      from: flat
+        \\      value_pointer: /score
+        \\  - id: j1
+        \\    type: template
+        \\    with: { template: "ship" }
+        \\  - id: j2
+        \\    type: template
+        \\    with: { template: "ship" }
+        \\  - id: j3
+        \\    type: template
+        \\    with: { template: "hold" }
+        \\  - id: verdict
+        \\    type: aggregate
+        \\    depends_on: [j1, j2, j3]
+        \\    with:
+        \\      op: vote
+        \\outputs:
+        \\  unique_count:
+        \\    node: stats
+        \\    pointer: /count
+        \\  mean_score:
+        \\    node: stats
+        \\    pointer: /mean
+        \\  winner:
+        \\    node: verdict
+        \\    pointer: /winner
+    ;
+
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(yaml_src.ptr, yaml_src.len, null, 0));
+    const h = dagobert_session_new(yaml_src.ptr, yaml_src.len, null, 0);
+    try testing.expect(h != 0);
+    defer dagobert_session_free(h);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    const outs = rep.object.get("outputs").?.object;
+    try testing.expectEqualStrings("3", outs.get("unique_count").?.string);
+    try testing.expectEqualStrings("0.6", outs.get("mean_score").?.string);
+    try testing.expectEqualStrings("ship", outs.get("winner").?.string);
 }

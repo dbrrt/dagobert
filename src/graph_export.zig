@@ -23,7 +23,8 @@ pub fn isPortableType(node_type: []const u8) bool {
         std.mem.eql(u8, node_type, "coalesce") or
         std.mem.eql(u8, node_type, "rank") or
         std.mem.eql(u8, node_type, "switch") or
-        std.mem.eql(u8, node_type, "chunk");
+        std.mem.eql(u8, node_type, "chunk") or
+        std.mem.eql(u8, node_type, "aggregate");
 }
 
 pub fn render(
