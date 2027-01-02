@@ -1625,3 +1625,106 @@ test "Engine enforces workflow token budget mid-run, exempts cache hits, and rec
     try testing.expectEqual(@as(u64, 30), rep2.total_output_tokens);
     try testing.expectEqual(Scheduler.Status.succeeded, rep2.results[1].status);
 }
+
+test "Engine combines numeric when thresholds, token budget, and guard JSON schema under TSan" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const guard_exec = @import("executor/guard.zig");
+    const coalesce_exec = @import("executor/coalesce.zig");
+
+    const JudgeMock = struct {
+        fn exec(_: *@This(), exec_arena: Allocator, _: Io, req: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            var score_txt: []const u8 = "0.91";
+            for (req.workflow_inputs) |wi| {
+                if (std.mem.eql(u8, wi.node, "score")) score_txt = wi.output;
+            }
+            return .{
+                .output = try std.fmt.allocPrint(exec_arena, "{{\"answer\":\"verified\",\"score\":{s}}}", .{score_txt}),
+                .usage = .{ .model = "mock-judge", .input_tokens = 25, .output_tokens = 15 },
+            };
+        }
+    };
+
+    var mock: JudgeMock = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "judge_llm", Fake(JudgeMock, JudgeMock.exec).executor(&mock) },
+            .{ "guard", guard_exec.executor },
+            .{ "template", template_exec.executor },
+            .{ "coalesce", coalesce_exec.executor },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: phase-m-combined
+        \\budget:
+        \\  max_total_tokens: 100
+        \\inputs:
+        \\  score: { type: number, default: 0.91 }
+        \\nodes:
+        \\  - id: judge
+        \\    type: judge_llm
+        \\  - id: verify
+        \\    type: guard
+        \\    depends_on: [judge]
+        \\    with:
+        \\      schema:
+        \\        type: object
+        \\        required: [answer, score]
+        \\        additionalProperties: false
+        \\        properties:
+        \\          answer: { type: string, minLength: 1 }
+        \\          score: { type: number, minimum: 0, maximum: 1 }
+        \\  - id: high_conf
+        \\    type: template
+        \\    depends_on: [verify]
+        \\    when:
+        \\      node: verify
+        \\      pointer: /score
+        \\      gte: 0.8
+        \\    with:
+        \\      template: "HIGH:{{verify}}"
+        \\  - id: low_conf
+        \\    type: template
+        \\    depends_on: [verify]
+        \\    when:
+        \\      node: verify
+        \\      pointer: /score
+        \\      lt: 0.8
+        \\    with:
+        \\      template: "LOW:{{verify}}"
+        \\  - id: final
+        \\    type: coalesce
+        \\    depends_on: [high_conf, low_conf]
+        \\    join: any
+        \\outputs:
+        \\  result: final
+    , &diag);
+
+    const rep_high = try engine.run(a, io, wf, &diag);
+    try testing.expect(rep_high.succeeded());
+    try testing.expect(std.mem.startsWith(u8, rep_high.outputs[0].value, "HIGH:"));
+
+    var low_in: std.json.ObjectMap = .empty;
+    try low_in.put(a, "score", .{ .float = 0.45 });
+    const rep_low = try engine.runOptions(a, io, wf, .{ .inputs = low_in }, &diag);
+    try testing.expect(rep_low.succeeded());
+    try testing.expect(std.mem.startsWith(u8, rep_low.outputs[0].value, "LOW:"));
+
+    // Score out of [0, 1] fails guard JSON schema validation cleanly.
+    var bad_in: std.json.ObjectMap = .empty;
+    try bad_in.put(a, "score", .{ .float = 1.5 });
+    const rep_bad = try engine.runOptions(a, io, wf, .{ .inputs = bad_in }, &diag);
+    try testing.expect(!rep_bad.succeeded());
+    try testing.expectEqual(@as(usize, 1), rep_bad.failed);
+    try testing.expect(std.mem.indexOf(u8, rep_bad.results[1].@"error", "schema violation at \"/score\"") != null);
+}

@@ -116,6 +116,7 @@ fn validateBuiltinConfig(arena: Allocator, node_type: []const u8, with: std.json
 
 fn validateBuiltinReferences(arena: Allocator, node_type: []const u8, with: std.json.ObjectMap, refs: Executor.References) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, node_type, "template")) return template_exec.validateConfigReferences(arena, with, refs);
+    if (std.mem.eql(u8, node_type, "guard")) return guard_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "coalesce")) return coalesce_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "rank")) return rank_exec.validateConfigReferences(arena, with, refs);
     if (std.mem.eql(u8, node_type, "switch")) return switch_exec.validateConfigReferences(arena, with, refs);
@@ -2069,4 +2070,82 @@ test "WASM validate surfaces budget and session enforces budget_exceeded canceli
 
     try testing.expectEqual(@as(u32, 1), dagobert_session_trace(h));
     try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "\"status\":\"budget_exceeded\"") != null);
+}
+
+test "WASM validates guard from references and executes recursive guard schema zero-hop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Rejects guard `from` missing from `depends_on`
+    const bad_from_yaml =
+        \\name: bad-guard-from
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+        \\    with: { template: "{}" }
+        \\  - id: b
+        \\    type: template
+        \\    with: { template: "{}" }
+        \\  - id: g
+        \\    type: guard
+        \\    depends_on: [a]
+        \\    with:
+        \\      from: b
+        \\      schema:
+        \\        type: object
+    ;
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(bad_from_yaml.ptr, bad_from_yaml.len, null, 0));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "not in depends_on") != null);
+
+    // 2. Rejects unknown JSON Schema keywords upfront
+    const bad_kw_yaml =
+        \\name: bad-guard-kw
+        \\nodes:
+        \\  - id: a
+        \\    type: template
+        \\    with: { template: "{}" }
+        \\  - id: g
+        \\    type: guard
+        \\    depends_on: [a]
+        \\    with:
+        \\      schema:
+        \\        type: object
+        \\        $ref: "#/defs/x"
+    ;
+    try testing.expectEqual(@as(u32, 0), dagobert_validate(bad_kw_yaml.ptr, bad_kw_yaml.len, null, 0));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "unknown schema keyword") != null);
+
+    // 3. Evaluates recursive JSON Schema zero-hop inside WASM session
+    const ok_yaml =
+        \\name: wasm-guard-schema
+        \\nodes:
+        \\  - id: raw
+        \\    type: template
+        \\    with:
+        \\      template: '{"answer":"yes","confidence":0.88}'
+        \\  - id: checked
+        \\    type: guard
+        \\    depends_on: [raw]
+        \\    with:
+        \\      schema:
+        \\        type: object
+        \\        required: [answer, confidence]
+        \\        additionalProperties: false
+        \\        properties:
+        \\          answer: { type: string, enum: [yes, no] }
+        \\          confidence: { type: number, minimum: 0.5, maximum: 1.0 }
+        \\outputs:
+        \\  verdict:
+        \\    node: checked
+        \\    pointer: /answer
+    ;
+    const h = dagobert_session_new(ok_yaml.ptr, ok_yaml.len, null, 0);
+    try testing.expect(h != 0);
+    defer dagobert_session_free(h);
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h));
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(rep.object.get("succeeded").?.bool);
+    try testing.expectEqualStrings("yes", rep.object.get("outputs").?.object.get("verdict").?.string);
 }
