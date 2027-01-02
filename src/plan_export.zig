@@ -537,63 +537,7 @@ fn evalStaticPredicate(
     raw_text: []const u8,
     pred: workflow.WhenPredicate,
 ) Allocator.Error!bool {
-    if (pred.pointer) |ptr| {
-        const maybe_val: ?std.json.Value = if (!target_present)
-            null
-        else
-            try Scheduler.extractJsonPointer(arena, raw_text, ptr);
-
-        return switch (pred.op) {
-            .exists => |want| (if (maybe_val) |v| v != .null else false) == want,
-            .equals => |want| if (maybe_val) |v| (if (v == .null) false else std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else false,
-            .not_equals => |want| if (maybe_val) |v| (if (v == .null) true else !std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else true,
-            .contains => |needle| if (maybe_val) |v| try jsonValueContainsScalar(arena, v, needle) else false,
-            .in => |candidates| if (maybe_val) |v| blk: {
-                if (v == .null) break :blk false;
-                const actual = try jsonValueToScalar(arena, v);
-                break :blk sliceContainsStr(candidates, actual);
-            } else false,
-        };
-    }
-
-    return switch (pred.op) {
-        .exists => |want| (target_present and raw_text.len > 0) == want,
-        .equals => |want| target_present and std.mem.eql(u8, raw_text, want),
-        .not_equals => |want| !target_present or !std.mem.eql(u8, raw_text, want),
-        .contains => |needle| if (!target_present) false else blk: {
-            if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw_text, .{})) |parsed| {
-                if (parsed == .array or parsed == .string) break :blk try jsonValueContainsScalar(arena, parsed, needle);
-            } else |_| {}
-            break :blk std.mem.indexOf(u8, raw_text, needle) != null;
-        },
-        .in => |candidates| target_present and sliceContainsStr(candidates, raw_text),
-    };
-}
-
-fn jsonValueToScalar(arena: Allocator, v: std.json.Value) Allocator.Error![]const u8 {
-    return switch (v) {
-        .string => |s| s,
-        .integer => |n| std.fmt.allocPrint(arena, "{d}", .{n}),
-        .float => |n| std.fmt.allocPrint(arena, "{d}", .{n}),
-        .number_string => |s| s,
-        .bool => |b| if (b) "true" else "false",
-        .null => "",
-        .array, .object => std.json.Stringify.valueAlloc(arena, v, .{}),
-    };
-}
-
-fn jsonValueContainsScalar(arena: Allocator, v: std.json.Value, needle: []const u8) Allocator.Error!bool {
-    return switch (v) {
-        .string => |s| std.mem.indexOf(u8, s, needle) != null,
-        .array => |arr| blk: {
-            for (arr.items) |item| {
-                if (item == .null) continue;
-                if (std.mem.eql(u8, try jsonValueToScalar(arena, item), needle)) break :blk true;
-            }
-            break :blk false;
-        },
-        else => false,
-    };
+    return Scheduler.evalPredicateValue(arena, target_present, raw_text, pred.pointer, pred.op);
 }
 
 fn sliceContainsStr(haystack: []const []const u8, needle: []const u8) bool {
@@ -723,4 +667,43 @@ test "computes parallel waves and predicts seeded, cached, skip_condition cascad
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, js, .{});
     try testing.expectEqual(@as(i64, 5), parsed.object.get("summary").?.object.get("total_waves").?.integer);
     try testing.expectEqual(@as(usize, 5), parsed.object.get("waves").?.array.items.len);
+}
+
+test "predicts static numeric when.input skip cascades in execution plans" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: numeric-plan
+        \\inputs:
+        \\  min_score: { type: number, default: 0.9 }
+        \\nodes:
+        \\  - id: strict_branch
+        \\    type: template
+        \\    when:
+        \\      input: min_score
+        \\      lt: 0.5
+        \\    with:
+        \\      template: low
+        \\  - id: active_branch
+        \\    type: template
+        \\    when:
+        \\      input: min_score
+        \\      gte: 0.8
+        \\    with:
+        \\      template: high
+    , &diag);
+
+    const vertices = try a.alloc(dag.Node, wf.nodes.len);
+    for (wf.nodes, vertices) |n, *v| v.* = .{ .id = n.id, .depends_on = n.depends_on };
+    const graph = try dag.Graph.init(a, vertices, &diag);
+    const wf_inputs = try workflow.resolveInputsJson(a, wf.inputs, .empty, &diag);
+
+    const plan = try build(a, wf, graph, .{ .workflow_inputs = wf_inputs }, &diag);
+    try testing.expectEqual(@as(usize, 1), plan.summary.skip_condition);
+    try testing.expectEqual(@as(usize, 1), plan.summary.run);
+    try testing.expectEqualStrings("skip_condition", plan.nodes[0].action);
+    try testing.expectEqualStrings("run", plan.nodes[1].action);
 }

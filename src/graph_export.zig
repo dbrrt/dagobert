@@ -74,6 +74,18 @@ pub fn formatWhenSummary(arena: Allocator, pred: workflow.WhenPredicate) Allocat
         .exists => |b| {
             try out.appendSlice(arena, if (b) " exists" else " !exists");
         },
+        .gt => |v| {
+            try out.print(arena, " > {d}", .{v});
+        },
+        .gte => |v| {
+            try out.print(arena, " >= {d}", .{v});
+        },
+        .lt => |v| {
+            try out.print(arena, " < {d}", .{v});
+        },
+        .lte => |v| {
+            try out.print(arena, " <= {d}", .{v});
+        },
     }
     return out.items;
 }
@@ -481,4 +493,13 @@ test "renders Mermaid, Graphviz DOT, and JSON DAG exports with policies, when la
     try testing.expect(parsed.object.get("nodes").?.array.items[0].object.get("cache").?.bool);
     try testing.expectEqual(@as(usize, 2), parsed.object.get("edges").?.array.items.len);
     try testing.expect(parsed.object.get("edges").?.array.items[0].object.get("conditional").?.bool);
+
+    try testing.expectEqualStrings(
+        "scorer/0/score >= 0.75",
+        try formatWhenSummary(a, .{
+            .source = .{ .node = "scorer" },
+            .pointer = "/0/score",
+            .op = .{ .gte = 0.75 },
+        }),
+    );
 }

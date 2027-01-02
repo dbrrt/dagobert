@@ -765,13 +765,26 @@ fn evalWhenPredicate(
         },
     }
 
-    if (pred.pointer) |ptr| {
+    return evalPredicateValue(arena, target_present, raw_text, pred.pointer, pred.op);
+}
+
+/// Evaluates a `WhenOp` (with optional RFC 6901 `pointer`) against a scalar or
+/// JSON string value without side effects. Shared by `Scheduler`, `plan_export`,
+/// and `eval_runner`.
+pub fn evalPredicateValue(
+    arena: Allocator,
+    target_present: bool,
+    raw_text: []const u8,
+    pointer: ?[]const u8,
+    op: workflow.WhenOp,
+) Allocator.Error!bool {
+    if (pointer) |ptr| {
         const maybe_val: ?std.json.Value = if (!target_present)
             null
         else
             try extractJsonPointer(arena, raw_text, ptr);
 
-        return switch (pred.op) {
+        return switch (op) {
             .exists => |want| (if (maybe_val) |v| v != .null else false) == want,
             .equals => |want| if (maybe_val) |v| (if (v == .null) false else std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else false,
             .not_equals => |want| if (maybe_val) |v| (if (v == .null) true else !std.mem.eql(u8, try jsonValueToScalar(arena, v), want)) else true,
@@ -781,10 +794,14 @@ fn evalWhenPredicate(
                 const actual = try jsonValueToScalar(arena, v);
                 break :blk sliceContainsStr(candidates, actual);
             } else false,
+            .gt => |bound| if (maybe_val) |v| (if (jsonValueToFiniteNumber(v)) |num| num > bound else false) else false,
+            .gte => |bound| if (maybe_val) |v| (if (jsonValueToFiniteNumber(v)) |num| num >= bound else false) else false,
+            .lt => |bound| if (maybe_val) |v| (if (jsonValueToFiniteNumber(v)) |num| num < bound else false) else false,
+            .lte => |bound| if (maybe_val) |v| (if (jsonValueToFiniteNumber(v)) |num| num <= bound else false) else false,
         };
     }
 
-    return switch (pred.op) {
+    return switch (op) {
         .exists => |want| (target_present and raw_text.len > 0) == want,
         .equals => |want| target_present and std.mem.eql(u8, raw_text, want),
         .not_equals => |want| !target_present or !std.mem.eql(u8, raw_text, want),
@@ -795,6 +812,26 @@ fn evalWhenPredicate(
             break :blk std.mem.indexOf(u8, raw_text, needle) != null;
         },
         .in => |candidates| target_present and sliceContainsStr(candidates, raw_text),
+        .gt => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num > bound else false) else false,
+        .gte => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num >= bound else false) else false,
+        .lt => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num < bound else false) else false,
+        .lte => |bound| if (target_present) (if (parseFiniteText(raw_text)) |num| num <= bound else false) else false,
+    };
+}
+
+fn parseFiniteText(raw_text: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, raw_text, &std.ascii.whitespace);
+    if (trimmed.len == 0) return null;
+    const val = std.fmt.parseFloat(f64, trimmed) catch return null;
+    return if (std.math.isFinite(val)) val else null;
+}
+
+fn jsonValueToFiniteNumber(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |n| if (std.math.isFinite(n)) n else null,
+        .number_string, .string => |s| parseFiniteText(s),
+        else => null,
     };
 }
 
@@ -1468,4 +1505,77 @@ test "resolves declared workflow outputs, RFC 6901 pointers, defaults, optional 
     const parsed_cp = try parseCheckpoint(a, cp_bytes, &diag);
     try testing.expectEqual(1, parsed_cp.len);
     try testing.expect(parsed_cp[0].cached);
+}
+
+test "evaluates numeric when predicates gt gte lt lte over inputs and JSON pointers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: numeric-when
+        \\inputs:
+        \\  threshold: { type: number, default: 0.7 }
+        \\nodes:
+        \\  - id: scorer
+        \\    type: template
+        \\  - id: high_conf
+        \\    type: template
+        \\    depends_on: [scorer]
+        \\    when:
+        \\      node: scorer
+        \\      pointer: /0/score
+        \\      gte: 0.75
+        \\  - id: low_conf
+        \\    type: template
+        \\    depends_on: [scorer]
+        \\    when:
+        \\      node: scorer
+        \\      pointer: /0/score
+        \\      lt: 0.75
+        \\  - id: non_numeric_safe
+        \\    type: template
+        \\    depends_on: [scorer]
+        \\    when:
+        \\      node: scorer
+        \\      pointer: /0/label
+        \\      gt: 0
+        \\  - id: input_gate
+        \\    type: template
+        \\    when:
+        \\      input: threshold
+        \\      lte: 0.7
+    , &diag);
+
+    const vertices = try a.alloc(dag.Node, wf.nodes.len);
+    for (wf.nodes, vertices) |n, *v| v.* = .{ .id = n.id, .depends_on = n.depends_on };
+    const graph = try dag.Graph.init(a, vertices, &diag);
+
+    var sched = try Scheduler.initWithInputs(
+        a,
+        wf,
+        graph,
+        4,
+        &.{.{ .node = "threshold", .output = "0.7" }},
+    );
+    while (try sched.next(a)) |job| {
+        if (std.mem.eql(u8, job.node.id, "scorer")) {
+            _ = try sched.complete(a, job.index, .{
+                .output = "[{\"score\":0.82,\"label\":\"doc-a\"}]",
+            });
+        } else {
+            _ = try sched.complete(a, job.index, .{ .output = "ok" });
+        }
+    }
+    const report = try sched.finish(a);
+    try testing.expect(report.succeeded());
+    try testing.expectEqual(@as(usize, 2), report.condition_skipped);
+    for (report.results) |res| {
+        if (std.mem.eql(u8, res.node, "high_conf") or std.mem.eql(u8, res.node, "input_gate")) {
+            try testing.expectEqual(Status.succeeded, res.status);
+        } else if (std.mem.eql(u8, res.node, "low_conf") or std.mem.eql(u8, res.node, "non_numeric_safe")) {
+            try testing.expectEqual(Status.skipped, res.status);
+        }
+    }
 }

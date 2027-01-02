@@ -57,6 +57,10 @@ pub const WhenOp = union(enum) {
     contains: []const u8,
     in: []const []const u8,
     exists: bool,
+    gt: f64,
+    gte: f64,
+    lt: f64,
+    lte: f64,
 };
 
 /// Structured sans-I/O predicate deciding whether a ready node executes or
@@ -600,7 +604,7 @@ const Decoder = struct {
         if (source.data != .mapping) {
             return d.fail("line {d}: when must be a mapping", .{source.line});
         }
-        const Field = enum { node, input, pointer, equals, not_equals, contains, in, exists };
+        const Field = enum { node, input, pointer, equals, not_equals, contains, in, exists, gt, gte, lt, lte };
         var src_node: ?[]const u8 = null;
         var src_input: ?[]const u8 = null;
         var pointer: ?[]const u8 = null;
@@ -659,6 +663,22 @@ const Decoder = struct {
                     op = .{ .exists = entry.node.value.bool };
                     op_count += 1;
                 },
+                .gt => {
+                    op = .{ .gt = try d.finiteFloat(entry.node, "when.gt") };
+                    op_count += 1;
+                },
+                .gte => {
+                    op = .{ .gte = try d.finiteFloat(entry.node, "when.gte") };
+                    op_count += 1;
+                },
+                .lt => {
+                    op = .{ .lt = try d.finiteFloat(entry.node, "when.lt") };
+                    op_count += 1;
+                },
+                .lte => {
+                    op = .{ .lte = try d.finiteFloat(entry.node, "when.lte") };
+                    op_count += 1;
+                },
             }
         }
 
@@ -673,7 +693,7 @@ const Decoder = struct {
             return d.fail("line {d}: when requires either \"node\" or \"input\"", .{source.line});
 
         if (op_count == 0) {
-            return d.fail("line {d}: when requires an operator (equals, not_equals, contains, in, or exists)", .{source.line});
+            return d.fail("line {d}: when requires an operator (equals, not_equals, contains, in, exists, gt, gte, lt, or lte)", .{source.line});
         }
         if (op_count > 1) {
             return d.fail("line {d}: when must specify only one operator", .{source.line});
@@ -684,6 +704,18 @@ const Decoder = struct {
             .pointer = pointer,
             .op = op.?,
         };
+    }
+
+    fn finiteFloat(d: Decoder, source: *const yaml.Node, what: []const u8) Error!f64 {
+        const f: f64 = switch (source.value) {
+            .integer => |n| @floatFromInt(n),
+            .float => |n| n,
+            else => return d.fail("line {d}: {s} must be a finite number", .{ source.line, what }),
+        };
+        if (!std.math.isFinite(f)) {
+            return d.fail("line {d}: {s} must be a finite number", .{ source.line, what });
+        }
+        return f;
     }
 
     fn nonNullScalar(d: Decoder, source: *const yaml.Node, what: []const u8) Error![]const u8 {
@@ -917,6 +949,8 @@ test "rejects invalid workflows" {
         .{ .source = "name: x\noutputs: {ans: {node: a, pointer: bad}}\nnodes: [{id: a, type: shell}]", .want = "RFC 6901 JSON pointer" },
         .{ .source = "name: x\noutputs: {ans: {node: a, extra: 1}}\nnodes: [{id: a, type: shell}]", .want = "unknown field \"extra\" in output" },
         .{ .source = "name: x\noutputs: {ans: {node: a, optional: 1}}\nnodes: [{id: a, type: shell}]", .want = "optional must be a boolean" },
+        .{ .source = "name: x\nnodes: [{id: a, type: shell, when: {input: q, gt: nope}}]", .want = "when.gt must be a finite number" },
+        .{ .source = "name: x\nnodes: [{id: a, type: shell, when: {input: q, gte: 1, lte: 2}}]", .want = "when must specify only one operator" },
     };
     for (cases) |case| {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
