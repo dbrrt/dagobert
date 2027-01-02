@@ -639,6 +639,7 @@ test {
     _ = @import("Trace.zig");
     _ = @import("graph_export.zig");
     _ = @import("plan_export.zig");
+    _ = @import("eval_runner.zig");
     _ = @import("protocol.zig");
     _ = @import("ws.zig");
     _ = @import("Worker.zig");

@@ -17,6 +17,7 @@ pub const WorkerClient = @import("WorkerClient.zig");
 pub const http_transport = @import("http_transport.zig");
 pub const graph_export = @import("graph_export.zig");
 pub const plan_export = @import("plan_export.zig");
+pub const eval_runner = @import("eval_runner.zig");
 pub const Trace = @import("Trace.zig");
 pub const Cache = @import("Cache.zig");
 
