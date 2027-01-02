@@ -195,6 +195,13 @@
         border-color: var(--accent);
         box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.25);
       }
+      .node-badge.fallback {
+        border-color: var(--warn);
+        box-shadow: inset 0 0 0 1px rgba(210, 153, 34, 0.28);
+      }
+      .node-badge.fallback .tag {
+        color: var(--warn);
+      }
       .node-badge.failed {
         border-color: var(--err);
       }
@@ -239,6 +246,7 @@
         <h2>Workflow YAML</h2>
         <div class="toolbar">
           <select id="presetSelect" aria-label="Preset workflow">
+            <option value="resilient_extract_map">Preset: Resilient Extract &amp; Map (Fallback + Deadline + Matrix Eval)</option>
             <option value="hybrid_chunk_rag">Preset: Hybrid Chunked RAG (Budget + Chunk + Aggregate + Schema Guard)</option>
             <option value="semantic_rag">Preset: Semantic RAG (Rank + Switch + Cache + Outputs)</option>
             <option value="portable">Preset: Zero-Hop Portable WASM</option>
@@ -274,6 +282,13 @@
         <div class="toolbar" style="justify-content: space-between">
           <h2>Offline Eval Suite (.eval.yaml)</h2>
           <div class="toolbar">
+            <input
+              id="evalFilterInput"
+              type="text"
+              placeholder="Filter cases…"
+              style="max-width: 150px"
+              aria-label="Filter eval cases by substring"
+            />
             <select id="evalFormatSelect" aria-label="Eval output format">
               <option value="json">Report (Cards + JSON)</option>
               <option value="text">Report (Text)</option>
@@ -767,9 +782,218 @@ outputs:
     pointer: /0/item/text
   guidance: persona
   answer: synthesize`,
+
+        resilient_extract_map: `name: resilient-extract-map
+budget:
+  max_input_tokens: 4000
+  max_output_tokens: 1500
+  max_total_tokens: 5000
+  max_duration_ms: 10000
+inputs:
+  incident:
+    type: string
+    required: true
+  mode:
+    type: string
+    default: offline
+nodes:
+  - id: offline_notes
+    type: template
+    cache: true
+    when:
+      input: mode
+      equals: offline
+    with:
+      template: |
+        Conversational triage notes for incident: {{inputs.incident}}
+
+        \`\`\`json
+        {
+          "source": "offline-notes",
+          "actions": [
+            {"id": "ACT-101", "service": "svc-scheduler", "priority": 2, "owner": "core", "summary": "Verify max_duration_ms deadline timer cancellation"},
+            {"id": "ACT-102", "service": "svc-cache", "priority": 1, "owner": "storage", "summary": "Ensure fallback_used outputs bypass SHA-256 Cache.put"},
+            {"id": "ACT-103", "service": "docs-portal", "priority": 4, "owner": "docs", "summary": "Refresh architecture overview"}
+          ]
+        }
+        \`\`\`
+
+        \`\`\`sh
+        ./bin/dagobert eval examples/resilient-extract-map.eval.yaml
+        \`\`\`
+  - id: llm_triage
+    type: mock_llm
+    cache: true
+    when:
+      input: mode
+      equals: llm
+    timeout_ms: 4000
+    retry:
+      max_attempts: 2
+      backoff_ms: 120
+      max_backoff_ms: 500
+    on_error:
+      policy: fallback
+      fallback: |
+        Primary LLM unavailable after retries; emitting emergency fallback runbook:
+
+        \`\`\`json
+        {
+          "source": "emergency-fallback",
+          "actions": [
+            {"id": "FB-900", "service": "svc-oncall", "priority": 1, "owner": "sre", "summary": "Page primary on-call and inspect upstream LLM provider health"}
+          ]
+        }
+        \`\`\`
+
+        \`\`\`sh
+        ./bin/dagobert validate examples/resilient-extract-map.yaml
+        \`\`\`
+    with:
+      model: browser-triage-prose
+      prompt: "Triage incident: {{inputs.incident}}"
+  - id: raw_triage
+    type: coalesce
+    depends_on: [llm_triage, offline_notes]
+    join: any
+    with:
+      prefer: [llm_triage, offline_notes]
+      require_non_empty: true
+  - id: extracted_payload
+    type: extract
+    cache: true
+    depends_on: [raw_triage]
+    with:
+      from: raw_triage
+      mode: json
+  - id: runbook_script
+    type: extract
+    cache: true
+    depends_on: [raw_triage]
+    with:
+      from: raw_triage
+      mode: fenced
+      language: sh
+      required: false
+      default: ""
+  - id: verified_payload
+    type: guard
+    cache: true
+    depends_on: [extracted_payload]
+    with:
+      from: extracted_payload
+      schema:
+        type: object
+        required: [source, actions]
+        additionalProperties: false
+        properties:
+          source:
+            type: string
+            enum: [offline-notes, llm-primary, emergency-fallback]
+          actions:
+            type: array
+            items:
+              type: object
+              required: [id, service, priority, owner, summary]
+              additionalProperties: false
+              properties:
+                id: { type: string, minLength: 3 }
+                service: { type: string, minLength: 2 }
+                priority: { type: integer, minimum: 1, maximum: 5 }
+                owner: { type: string, minLength: 2 }
+                summary: { type: string, minLength: 8 }
+  - id: urgent_svc_actions
+    type: map
+    cache: true
+    depends_on: [verified_payload]
+    with:
+      from: verified_payload
+      pointer: /actions
+      where:
+        - pointer: /priority
+          lte: 2
+        - pointer: /service
+          starts_with: "svc-"
+      sort_by:
+        pointer: /priority
+        order: asc
+      limit: 5
+      select:
+        id: /id
+        service: /service
+        priority: /priority
+        summary: /summary
+  - id: formatted_actions
+    type: map
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: false
+    with:
+      from: urgent_svc_actions
+      template: "- [P{{item.priority}}] {{item.id}} ({{item.service}}): {{item.summary}}"
+      join_separator: "\\n"
+  - id: no_urgent_actions
+    type: template
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: true
+    with:
+      template: "No urgent svc-* actions required."
+  - id: action_digest
+    type: coalesce
+    depends_on: [formatted_actions, no_urgent_actions]
+    join: any
+    with:
+      prefer: [formatted_actions, no_urgent_actions]
+      require_non_empty: true
+  - id: verified_runbook
+    type: template
+    cache: true
+    depends_on: [runbook_script]
+    when:
+      node: runbook_script
+      ends_with: ".yaml"
+    with:
+      template: "{{runbook_script}}"
+  - id: action_stats
+    type: aggregate
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: false
+    with:
+      op: stats
+      from: urgent_svc_actions
+      value_pointer: /priority
+outputs:
+  source:
+    node: verified_payload
+    pointer: /source
+  top_action_id:
+    node: urgent_svc_actions
+    pointer: /0/id
+    default: none
+  urgent_count:
+    node: action_stats
+    pointer: /count
+    default: "0"
+  digest: action_digest
+  runbook:
+    node: verified_runbook
+    default: none`,
       };
 
       const PRESET_INPUTS = {
+        resilient_extract_map: JSON.stringify(
+          { incident: "Tail latency spike across scheduler and cache workers (set mode='llm' or include 'OUTAGE' to test fallback)", mode: "offline" },
+          null,
+          2,
+        ),
         hybrid_chunk_rag: JSON.stringify(
           { query: "How do token budgets halt pending dispatches?", audience: "engineer", mode: "offline" },
           null,
@@ -788,6 +1012,91 @@ outputs:
       };
 
       const PRESET_EVALS = {
+        resilient_extract_map: `name: resilient-extract-map-suite
+description: Matrix regression suite for on_error fallbacks, max_duration_ms deadlines, and extract/map pipelines
+defaults:
+  inputs:
+    incident: "Elevated tail latency across scheduler and cache workers"
+    mode: llm
+  expect:
+    succeeded: true
+    budget_exceeded: false
+    max_duration_ms: 5000
+    fallbacks_used: 0
+cases:
+  - name: offline-fenced-extract-and-map
+    inputs:
+      mode: offline
+    expect:
+      max_total_tokens: 0
+      node_status:
+        offline_notes: succeeded
+        llm_triage: skipped
+        formatted_actions: succeeded
+      outputs:
+        source: offline-notes
+        top_action_id: ACT-102
+        urgent_count: 2
+        digest:
+          starts_with: "- [P1] ACT-102 (svc-cache):"
+        runbook:
+          ends_with: "resilient-extract-map.eval.yaml"
+  - name: matrix-llm-prose-sweep
+    matrix:
+      service: [svc-auth, svc-gateway]
+      priority: [1, 2]
+    mocks:
+      llm_triage:
+        duration_ms: 420
+        usage:
+          model: gpt-4o-mini
+          input_tokens: 180
+          output_tokens: 65
+        output: |
+          Sure — here is the structured incident triage for {{matrix.service}}:
+          {"source":"llm-primary","actions":[{"id":"MAT-01","service":"{{matrix.service}}","priority":{{matrix.priority}},"owner":"platform","summary":"Mitigate tail latency on {{matrix.service}}"},{"id":"MAT-02","service":"ui-portal","priority":4,"owner":"web","summary":"Low priority cosmetic notice"}]}
+    expect:
+      max_total_tokens: 300
+      max_duration_ms: 1000
+      node_fallback:
+        llm_triage: false
+      outputs:
+        source: llm-primary
+        top_action_id: MAT-01
+        urgent_count: 1
+        digest:
+          starts_with: "- [P{{matrix.priority}}] MAT-01 ({{matrix.service}}):"
+  - name: primary-llm-outage-recovers-via-fallback
+    mocks:
+      llm_triage:
+        failure: "503 upstream provider unavailable"
+        duration_ms: 350
+    expect:
+      fallbacks_used: 1
+      max_duration_ms: 1500
+      node_fallback:
+        llm_triage: true
+        extracted_payload: false
+      outputs:
+        source: emergency-fallback
+        top_action_id: FB-900
+        digest:
+          starts_with: "- [P1] FB-900 (svc-oncall):"
+  - name: deadline-exceeded-halts-without-fallback
+    mocks:
+      llm_triage:
+        failure: "upstream hung beyond deadline"
+        duration_ms: 6000
+    expect:
+      succeeded: false
+      budget_exceeded: "max_duration_ms"
+      max_duration_ms: 15000
+      fallbacks_used: 0
+      node_status:
+        llm_triage: failed
+        extracted_payload: skipped
+      node_fallback:
+        llm_triage: false`,
         hybrid_chunk_rag: `name: hybrid-chunk-rag-suite
 description: Offline regression suite for hybrid chunked-RAG, token budgets, and schema guards
 share_cache: true
@@ -965,6 +1274,7 @@ cases:
       const budgetBanner = document.getElementById("budgetBanner");
       const clearCacheBtn = document.getElementById("clearCacheBtn");
       const downloadTraceBtn = document.getElementById("downloadTraceBtn");
+      const evalFilterInput = document.getElementById("evalFilterInput");
       const evalFormatSelect = document.getElementById("evalFormatSelect");
       const runEvalBtn = document.getElementById("runEvalBtn");
       const evalSummaryPill = document.getElementById("evalSummaryPill");
@@ -1006,7 +1316,54 @@ cases:
         handlers: {
           mock_llm: async (req, { signal, emitChunk }) => {
             const wfQuery = req.workflowInputs.find((i) => i.node === "query")?.output;
-            const prompt = req.inputs[0]?.output ?? wfQuery ?? "";
+            const wfIncident = req.workflowInputs.find((i) => i.node === "incident")?.output;
+            const prompt = req.inputs[0]?.output ?? wfQuery ?? wfIncident ?? "";
+            if (req.with.model === "browser-triage-prose") {
+              if (String(wfIncident ?? "").includes("OUTAGE")) {
+                await new Promise((r) => setTimeout(r, 40));
+                return {
+                  failure: "simulated 503 upstream provider outage",
+                  usage: { model: "browser-triage-prose", input_tokens: 18, output_tokens: 0 },
+                };
+              }
+              const prose = [
+                `Sure — here is the structured incident triage for: ${wfIncident ?? "incident"}\n\n`,
+                "```json\n",
+                JSON.stringify(
+                  {
+                    source: "llm-primary",
+                    actions: [
+                      {
+                        id: "LLM-201",
+                        service: "svc-gateway",
+                        priority: 1,
+                        owner: "edge",
+                        summary: "Drain overloaded edge workers and enforce max_duration_ms",
+                      },
+                      {
+                        id: "LLM-202",
+                        service: "svc-scheduler",
+                        priority: 2,
+                        owner: "core",
+                        summary: "Audit fallback recovery telemetry",
+                      },
+                    ],
+                  },
+                  null,
+                  2,
+                ),
+                "\n```",
+              ].join("");
+              for (let i = 0; i < prose.length; i += 36) {
+                if (signal.aborted) throw new Error("canceled");
+                await new Promise((r) => setTimeout(r, 25));
+                emitChunk(prose.slice(i, i + 36));
+              }
+              return {
+                output: prose,
+                usage: { model: "browser-triage-prose", input_tokens: 140, output_tokens: 58 },
+              };
+            }
             if (req.with.model === "browser-rag-json") {
               const payload = JSON.stringify({
                 status: "grounded",
@@ -1088,11 +1445,11 @@ cases:
       updateCacheStatus();
 
       function updateCaps() {
-        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch, chunk, aggregate | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
+        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch, chunk, aggregate, extract, map | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
       }
       updateCaps();
 
-      function updateBudgetUI(budget, usage = null, budgetExceeded = null) {
+      function updateBudgetUI(budget, usage = null, budgetExceeded = null, elapsedMs = null) {
         budgetPill.className = "status-pill";
         if (budgetExceeded) {
           budgetBanner.hidden = false;
@@ -1102,11 +1459,13 @@ cases:
           budgetBanner.textContent = "";
         }
 
-        const hasCeiling =
+        const hasTokenCeiling =
           budget &&
           (budget.max_total_tokens != null ||
             budget.max_input_tokens != null ||
             budget.max_output_tokens != null);
+        const hasDurationCeiling = budget && budget.max_duration_ms != null;
+        const hasCeiling = hasTokenCeiling || hasDurationCeiling;
 
         if (!hasCeiling) {
           if (usage) {
@@ -1118,27 +1477,39 @@ cases:
         }
 
         if (!usage) {
-          const limits = [];
-          if (budget.max_total_tokens != null) limits.push(`total<=${budget.max_total_tokens}`);
-          if (budget.max_input_tokens != null) limits.push(`in<=${budget.max_input_tokens}`);
-          if (budget.max_output_tokens != null) limits.push(`out<=${budget.max_output_tokens}`);
-          budgetPill.textContent = `Budget: ${limits.join(", ")} tok`;
+          const parts = [];
+          const tokLimits = [];
+          if (budget.max_total_tokens != null) tokLimits.push(`total<=${budget.max_total_tokens}`);
+          if (budget.max_input_tokens != null) tokLimits.push(`in<=${budget.max_input_tokens}`);
+          if (budget.max_output_tokens != null) tokLimits.push(`out<=${budget.max_output_tokens}`);
+          if (tokLimits.length > 0) parts.push(`${tokLimits.join(", ")} tok`);
+          if (hasDurationCeiling) parts.push(`<=${budget.max_duration_ms}ms`);
+          budgetPill.textContent = `Budget: ${parts.join(" · ")}`;
           budgetPill.classList.add("ready");
           return;
         }
 
         const totalUsed = usage.in + usage.out;
-        const totalCap = budget.max_total_tokens != null ? `/${budget.max_total_tokens}` : "";
-        const inCap = budget.max_input_tokens != null ? `/${budget.max_input_tokens}` : "";
-        const outCap = budget.max_output_tokens != null ? `/${budget.max_output_tokens}` : "";
-        budgetPill.textContent = `Budget: ${totalUsed}${totalCap} tok (in ${usage.in}${inCap}, out ${usage.out}${outCap})`;
+        const parts = [];
+        if (hasTokenCeiling || totalUsed > 0) {
+          const totalCap = budget.max_total_tokens != null ? `/${budget.max_total_tokens}` : "";
+          const inCap = budget.max_input_tokens != null ? `/${budget.max_input_tokens}` : "";
+          const outCap = budget.max_output_tokens != null ? `/${budget.max_output_tokens}` : "";
+          parts.push(`${totalUsed}${totalCap} tok (in ${usage.in}${inCap}, out ${usage.out}${outCap})`);
+        }
+        if (hasDurationCeiling) {
+          const shownMs = elapsedMs != null ? Math.round(elapsedMs) : 0;
+          parts.push(`${shownMs}/${budget.max_duration_ms}ms`);
+        }
+        budgetPill.textContent = `Budget: ${parts.join(" · ")}`;
 
         if (budgetExceeded) {
           budgetPill.classList.add("fail");
         } else if (
           (budget.max_total_tokens != null && totalUsed >= budget.max_total_tokens * 0.8) ||
           (budget.max_input_tokens != null && usage.in >= budget.max_input_tokens * 0.8) ||
-          (budget.max_output_tokens != null && usage.out >= budget.max_output_tokens * 0.8)
+          (budget.max_output_tokens != null && usage.out >= budget.max_output_tokens * 0.8) ||
+          (hasDurationCeiling && elapsedMs != null && elapsedMs >= budget.max_duration_ms * 0.8)
         ) {
           budgetPill.classList.add("warn");
         } else {
@@ -1187,7 +1558,8 @@ cases:
           div.textContent = `${node.id} (${node.type})`;
           const tag = document.createElement("span");
           tag.className = "tag";
-          tag.textContent = st === "cached" ? "CACHED" : node.execution;
+          tag.textContent =
+            st === "cached" ? "CACHED" : st === "fallback" ? "FALLBACK" : node.execution;
           div.appendChild(tag);
           if (node.cache) {
             const p = document.createElement("span");
@@ -1217,6 +1589,12 @@ cases:
             const p = document.createElement("span");
             p.className = "policy-tag";
             p.textContent = `${node.max_attempts}x`;
+            div.appendChild(p);
+          }
+          if (node.on_error === "fallback") {
+            const p = document.createElement("span");
+            p.className = "policy-tag";
+            p.textContent = "fallback";
             div.appendChild(p);
           }
           dagPlan.appendChild(div);
@@ -1259,7 +1637,9 @@ cases:
           const meta = document.createElement("span");
           meta.style.color = "var(--muted)";
           meta.style.fontWeight = "400";
-          meta.textContent = `tokens=${c.total_tokens} · cached=${c.cached}${c.budget_exceeded ? ` · budget=${c.budget_exceeded}` : ""}`;
+          const fbNote = c.fallbacks_used ? ` · fallbacks=${c.fallbacks_used}` : "";
+          const budgetNote = c.budget_exceeded ? ` · budget=${c.budget_exceeded}` : "";
+          meta.textContent = `tokens=${c.total_tokens} · cached=${c.cached}${fbNote}${budgetNote}`;
           header.appendChild(title);
           header.appendChild(meta);
           card.appendChild(header);
@@ -1283,13 +1663,17 @@ cases:
       function runEvalSuite() {
         if (!runtime) return;
         try {
-          const report = runtime.eval(yamlInput.value, evalInput.value);
+          const filterVal = evalFilterInput.value.trim();
+          const evalOpts = filterVal ? { filter: filterVal } : {};
+          const report = runtime.eval(yamlInput.value, evalInput.value, evalOpts);
           lastEvalExecuted = true;
           renderEvalCards(report);
           evalSummaryPill.className = `status-pill ${report.passed ? "ready" : "fail"}`;
-          evalSummaryPill.textContent = `Eval: ${report.passed_cases}/${report.total_cases} passed`;
+          const fbSuffix = report.fallbacks_used ? ` (${report.fallbacks_used} fb)` : "";
+          evalSummaryPill.textContent = `Eval: ${report.passed_cases}/${report.total_cases} passed${fbSuffix}`;
           if (evalFormatSelect.value === "text") {
             evalReportBox.textContent = runtime.eval(yamlInput.value, evalInput.value, {
+              ...evalOpts,
               format: "text",
             });
           } else {
@@ -1324,6 +1708,7 @@ cases:
         yamlInput.value = PRESETS[presetSelect.value];
         inputsJson.value = PRESET_INPUTS[presetSelect.value] ?? "{}";
         evalInput.value = PRESET_EVALS[presetSelect.value] ?? "";
+        evalFilterInput.value = "";
         resetEvalPanel();
         lastCheckpoint = null;
         resumeBtn.disabled = true;
@@ -1476,29 +1861,35 @@ cases:
                 renderPlan(summary, statuses, true);
                 appendLog(`[skipped] ${ev.node} (${ev.reason})`);
               } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
-                statuses[ev.node] = ev.result.status;
+                const usedFallback = Boolean(ev.result.fallback_used);
+                statuses[ev.node] = usedFallback ? "fallback" : ev.result.status;
                 renderPlan(summary, statuses, true);
                 const attemptsNote =
                   ev.result.attempts && ev.result.attempts > 1
                     ? `, attempts=${ev.result.attempts}`
                     : "";
-                appendLog(`\n[${ev.result.status}] ${ev.node} (${ev.execution}${attemptsNote})`);
+                const fbNote = usedFallback ? `, fallback (${ev.result.error ?? "error"})` : "";
+                appendLog(
+                  `\n[${usedFallback ? "fallback" : ev.result.status}] ${ev.node} (${ev.execution}${attemptsNote}${fbNote})`,
+                );
               }
             },
           });
-          const elapsed = (performance.now() - t0).toFixed(2);
+          const elapsedNum = performance.now() - t0;
+          const elapsed = elapsedNum.toFixed(2);
           lastTrace = report.trace ?? null;
           downloadTraceBtn.disabled = !lastTrace;
           updateBudgetUI(
             summary.budget ?? null,
             { in: report.totalInputTokens ?? 0, out: report.totalOutputTokens ?? 0 },
             report.budgetExceeded ?? null,
+            elapsedNum,
           );
           updateCacheStatus();
           renderWavePlanPreview();
           renderOutputs(report.outputs);
           appendLog(
-            `Done in ${elapsed} ms (cached=${report.cached}, tokens=${(report.totalInputTokens ?? 0) + (report.totalOutputTokens ?? 0)})`,
+            `Done in ${elapsed} ms (cached=${report.cached}, fallbacks=${report.fallbacksUsed ?? 0}, tokens=${(report.totalInputTokens ?? 0) + (report.totalOutputTokens ?? 0)})`,
           );
           reportBox.textContent = JSON.stringify(report, null, 2);
         } catch (err) {

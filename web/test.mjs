@@ -311,12 +311,22 @@ test("orchestrates hybrid WASM + live native `dagobert worker` over multiplexed 
   assert.equal(connected, true, `failed to connect to native dagobert worker at ${url}`);
 
   try {
-    assert.ok(pool.capabilities().includes("shell"));
-    assert.ok(pool.capabilities().includes("llm"));
-    assert.ok(pool.capabilities().includes("rank"));
-    assert.ok(pool.capabilities().includes("switch"));
-    assert.ok(pool.capabilities().includes("chunk"));
-    assert.ok(pool.capabilities().includes("aggregate"));
+    for (const builtin of [
+      "template",
+      "json",
+      "guard",
+      "coalesce",
+      "rank",
+      "switch",
+      "chunk",
+      "aggregate",
+      "extract",
+      "map",
+      "llm",
+      "shell",
+    ]) {
+      assert.ok(pool.capabilities().includes(builtin), `expected worker capability "${builtin}"`);
+    }
 
     const hybridYaml = `
 name: wasm-plus-native-ws
@@ -431,6 +441,45 @@ outputs:
     );
     assert.equal(remoteChunkAgg.succeeded, true);
     assert.equal(remoteChunkAgg.outputs.chunk_count, "2");
+
+    // Verify `extract` and `map` also execute remotely on `dagobert worker` when excluded from localTypes.
+    const remoteExtractMap = await runtime.run(
+      `
+name: remote-extract-map
+nodes:
+  - id: prose
+    type: template
+    with:
+      template: 'Note: [{"id":"svc-b","p":2},{"id":"svc-a","p":1},{"id":"web","p":1}] end.'
+  - id: items
+    type: extract
+    depends_on: [prose]
+    with:
+      from: prose
+      mode: json
+  - id: top_svc
+    type: map
+    depends_on: [items]
+    with:
+      from: items
+      where:
+        pointer: /id
+        starts_with: "svc-"
+      sort_by:
+        pointer: /p
+        order: asc
+      template: "{{item.id}}:P{{item.p}}"
+      join_separator: ","
+outputs:
+  summary: top_svc
+`,
+      {
+        pool,
+        localTypes: ["template", "json", "guard", "coalesce", "rank", "switch", "chunk", "aggregate"],
+      },
+    );
+    assert.equal(remoteExtractMap.succeeded, true);
+    assert.equal(remoteExtractMap.outputs.summary, "svc-a:P1,svc-b:P2");
   } finally {
     pool.close();
     child.kill("SIGTERM");
@@ -2036,3 +2085,533 @@ test("validates, plans, runs offline, and evaluates examples/hybrid-chunk-rag.{y
   assert.equal(cliEval.passed, true);
   assert.equal(cliEval.passed_cases, 4);
 });
+
+test("evaluates extended when predicates (starts_with, ends_with, is_empty) in runtime.plan() and runtime.run()", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: extended-when-predicates
+inputs:
+  route_key:
+    type: string
+    default: "svc-payments.yaml"
+  blank_note:
+    type: string
+    default: ""
+nodes:
+  - id: prefix_match
+    type: template
+    when:
+      input: route_key
+      starts_with: "svc-"
+    with:
+      template: "prefix-ok"
+  - id: suffix_mismatch
+    type: template
+    when:
+      input: route_key
+      ends_with: ".json"
+    with:
+      template: "should-skip"
+  - id: blank_input_branch
+    type: template
+    when:
+      input: blank_note
+      is_empty: true
+    with:
+      template: '{"items":[],"meta":{"tag":"prod-v2"},"non_empty":["x"]}'
+  - id: empty_array_branch
+    type: template
+    depends_on: [blank_input_branch]
+    when:
+      node: blank_input_branch
+      pointer: /items
+      is_empty: true
+    with:
+      template: "array-empty"
+  - id: non_empty_array_branch
+    type: template
+    depends_on: [blank_input_branch]
+    when:
+      node: blank_input_branch
+      pointer: /non_empty
+      is_empty: false
+    with:
+      template: "array-populated"
+  - id: suffix_node_branch
+    type: template
+    depends_on: [blank_input_branch]
+    when:
+      node: blank_input_branch
+      pointer: /meta/tag
+      ends_with: "-v2"
+    with:
+      template: "tag-v2"
+outputs:
+  prefix: prefix_match
+  empty_arr: empty_array_branch
+  pop_arr: non_empty_array_branch
+  tag: suffix_node_branch
+`;
+
+  const planObj = runtime.plan(wfYaml);
+  const planById = Object.fromEntries(planObj.waves.flatMap((w) => w.nodes).map((n) => [n.id, n]));
+  assert.equal(planById.prefix_match.action, "run");
+  assert.equal(planById.suffix_mismatch.action, "skip_condition");
+  assert.equal(planById.blank_input_branch.action, "run");
+  assert.equal(planById.empty_array_branch.action, "conditional");
+
+  const graphMermaid = runtime.graph(wfYaml, { format: "mermaid" });
+  assert.match(graphMermaid, /starts_with/);
+  assert.match(graphMermaid, /ends_with/);
+  assert.match(graphMermaid, /is_empty/);
+
+  const report = await runtime.run(wfYaml);
+  assert.equal(report.succeeded, true);
+  assert.equal(report.conditionSkipped, 1);
+  assert.equal(report.outputs.prefix, "prefix-ok");
+  assert.equal(report.outputs.empty_arr, "array-empty");
+  assert.equal(report.outputs.pop_arr, "array-populated");
+  assert.equal(report.outputs.tag, "tag-v2");
+});
+
+test("recovers failing nodes via on_error: fallback after retries without caching degraded fallback outputs", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: wasm-fallback-non-caching
+nodes:
+  - id: unstable_api
+    type: remote_api
+    cache: true
+    retry:
+      max_attempts: 2
+      backoff_ms: 10
+      max_backoff_ms: 20
+    on_error:
+      policy: fallback
+      fallback:
+        status: degraded
+        items: ["fallback-item"]
+    with:
+      endpoint: "/v1/items"
+  - id: local_guard
+    type: guard
+    depends_on: [unstable_api]
+    on_error:
+      policy: fallback
+      fallback: '{"status":"guard-recovered","items":["safe"]}'
+    with:
+      from: unstable_api
+      contains: '"status"'
+  - id: first_item
+    type: json
+    depends_on: [local_guard]
+    with:
+      from: local_guard
+      pointer: /items/0
+outputs:
+  status:
+    node: local_guard
+    pointer: /status
+  item: first_item
+`;
+
+  const val = runtime.validate(wfYaml, { capabilities: ["remote_api"] });
+  assert.equal(val.nodes.find((n) => n.id === "unstable_api").on_error, "fallback");
+
+  const sharedCache = { version: 1, entries: [] };
+  let shouldFail = true;
+  let calls = 0;
+  const handlers = {
+    remote_api: async () => {
+      calls += 1;
+      if (shouldFail) {
+        return { failure: "503 upstream gateway timeout" };
+      }
+      return { output: JSON.stringify({ status: "healthy", items: ["live-item"] }) };
+    },
+  };
+
+  // Run 1: worker fails both retry attempts -> recovers via on_error.fallback, does NOT write to Cache!
+  const run1 = await runtime.run(wfYaml, {
+    handlers,
+    cache: sharedCache,
+    trace: true,
+  });
+  assert.equal(run1.succeeded, true);
+  assert.equal(run1.fallbacksUsed, 1);
+  assert.equal(calls, 2);
+  assert.equal(run1.outputs.status, "degraded");
+  assert.equal(run1.outputs.item, "fallback-item");
+  const apiRes1 = run1.results.find((r) => r.node === "unstable_api");
+  assert.equal(apiRes1.status, "succeeded");
+  assert.equal(apiRes1.fallback_used, true);
+  assert.match(apiRes1.error, /503 upstream gateway timeout/);
+  assert.equal(sharedCache.entries.length, 0, "fallback-recovered outputs must never poison Cache");
+
+  // Run 2: upstream recovers -> because Run 1 did NOT cache the fallback, worker is called and now populates Cache!
+  shouldFail = false;
+  const run2 = await runtime.run(wfYaml, {
+    handlers,
+    cache: sharedCache,
+  });
+  assert.equal(run2.succeeded, true);
+  assert.equal(run2.fallbacksUsed, 0);
+  assert.equal(calls, 3);
+  assert.equal(run2.outputs.status, "healthy");
+  assert.equal(run2.outputs.item, "live-item");
+  assert.equal(sharedCache.entries.length, 1);
+
+  // Run 3: warm cache serves the healthy output with zero worker calls.
+  const run3 = await runtime.run(wfYaml, {
+    handlers,
+    cache: sharedCache,
+  });
+  assert.equal(run3.succeeded, true);
+  assert.equal(run3.cached, 1);
+  assert.equal(calls, 3);
+  assert.equal(run3.outputs.item, "live-item");
+});
+
+test("enforces workflow budget.max_duration_ms across WASM runtime.run() and CLI without triggering on_error fallback", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: wasm-deadline-budget
+budget:
+  max_total_tokens: 1000
+  max_duration_ms: 60
+nodes:
+  - id: slow_step
+    type: slow_worker
+    on_error:
+      policy: fallback
+      fallback: "must-not-mask-budget-deadline"
+  - id: after_slow
+    type: template
+    depends_on: [slow_step]
+    with:
+      template: "done={{slow_step}}"
+`;
+
+  const val = runtime.validate(wfYaml, { capabilities: ["slow_worker"] });
+  assert.equal(val.budget.max_duration_ms, 60);
+
+  const planText = runtime.plan(wfYaml, { format: "text", capabilities: ["slow_worker"] });
+  assert.match(planText, /max_duration_ms=60/);
+
+  let workerCanceled = false;
+  let resolveWorkerCanceled;
+  const workerCanceledPromise = new Promise((resolve) => {
+    resolveWorkerCanceled = resolve;
+  });
+  const events = [];
+  const channel = new MessageChannel();
+  serveWorkerPort(channel.port1, {
+    concurrency: 2,
+    handlers: {
+      slow_worker: async (_req, { signal }) => {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 1500);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              workerCanceled = true;
+              resolveWorkerCanceled();
+              reject(new Error("aborted by deadline"));
+            },
+            { once: true },
+          );
+        });
+        return { output: "too-late" };
+      },
+    },
+  });
+  const pool = new WorkerPool();
+  await pool.attachPort(channel.port2);
+
+  try {
+    const report = await runtime.run(wfYaml, {
+      pool,
+      onEvent: (ev) => events.push(ev),
+    });
+    // Wait for asynchronous MessagePort cancel frame delivery to port1.
+    await Promise.race([
+      workerCanceledPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for worker cancel")), 500)),
+    ]);
+    assert.equal(report.succeeded, false);
+    assert.equal(report.fallbacksUsed, 0, "on_error fallback must not mask max_duration_ms budget trips");
+    assert.match(report.budgetExceeded ?? "", /max_duration_ms budget exceeded/);
+    assert.ok(events.some((e) => e.type === "budget_exceeded"));
+    assert.equal(workerCanceled, true);
+    const slowRes = report.results.find((r) => r.node === "slow_step");
+    assert.notEqual(slowRes.fallback_used, true);
+    const afterRes = report.results.find((r) => r.node === "after_slow");
+    assert.equal(afterRes.status, "skipped");
+  } finally {
+    pool.close();
+    channel.port1.close();
+  }
+
+  // CLI `dagobert run` also enforces budget.max_duration_ms promptly against a slow shell command.
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "dagobert-deadline-cli-"));
+  const cliWfPath = path.join(tmpDir, "deadline.yaml");
+  await writeFile(
+    cliWfPath,
+    `name: cli-deadline
+budget:
+  max_duration_ms: 80
+nodes:
+  - id: hang
+    type: shell
+    on_error:
+      policy: fallback
+      fallback: "should-not-recover"
+    with:
+      command: "sleep 2"
+`,
+    "utf8",
+  );
+  try {
+    const t0 = performance.now();
+    let failedCli = null;
+    try {
+      await execFileAsync(nativeBinPath, ["run", cliWfPath]);
+    } catch (err) {
+      failedCli = err;
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(failedCli, "expected CLI run to fail when max_duration_ms expires");
+    assert.ok(elapsedMs < 1500, `expected CLI deadline to interrupt sleep 2 promptly (took ${elapsedMs.toFixed(0)}ms)`);
+    assert.match(failedCli.stderr ?? "", /max_duration_ms budget exceeded/);
+    const cliResults = JSON.parse(failedCli.stdout);
+    assert.equal(cliResults.length, 1);
+    assert.equal(cliResults[0].node, "hang");
+    assert.equal(cliResults[0].status, "failed");
+    assert.notEqual(cliResults[0].fallback_used, true);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("executes zero-hop portable extract (json, fenced, between, lines) and map (where, sort_by, select, template) inside WASM without workers", async () => {
+  const runtime = await loadRuntime();
+  const pipelineYaml = `
+name: wasm-extract-and-map
+nodes:
+  - id: llm_prose
+    type: template
+    with:
+      template: |
+        Analysis complete! Ignore inline brace {not: json} and inspect the payload:
+        {"team":"core","tickets":[
+          {"id":"T-3","service":"svc-router","score":0.91,"note":" brace } and \\"quote\\" safe "},
+          {"id":"T-1","service":"svc-auth","score":0.98,"note":"rotate keys"},
+          {"id":"T-2","service":"ui-docs","score":0.99,"note":"typo"},
+          {"id":"T-4","service":"svc-cache","score":0.40,"note":"low score"},
+          {"id":"T-5","service":"svc-worker","score":0.85,"note":"pool tune"}
+        ]}
+
+        \`\`\`sql
+        SELECT id FROM tickets WHERE priority = 1;
+        \`\`\`
+
+        \`\`\`sh
+        dagobert eval suite.eval.yaml
+        \`\`\`
+
+        <summary>Two urgent service tickets identified.</summary>
+        - bullet alpha
+        - bullet beta
+  - id: extracted_json
+    type: extract
+    depends_on: [llm_prose]
+    with:
+      from: llm_prose
+      mode: json
+  - id: sql_block
+    type: extract
+    depends_on: [llm_prose]
+    with:
+      from: llm_prose
+      mode: fenced
+      language: sql
+  - id: summary_tag
+    type: extract
+    depends_on: [llm_prose]
+    with:
+      from: llm_prose
+      mode: between
+      start_delimiter: "<summary>"
+      end_delimiter: "</summary>"
+  - id: bullets
+    type: extract
+    depends_on: [llm_prose]
+    with:
+      from: llm_prose
+      mode: lines
+      prefix: "- "
+      strip_prefix: true
+      all: true
+  - id: top_svc_tickets
+    type: map
+    depends_on: [extracted_json]
+    with:
+      from: extracted_json
+      pointer: /tickets
+      where:
+        - pointer: /service
+          starts_with: "svc-"
+        - pointer: /score
+          gte: 0.8
+      sort_by:
+        pointer: /score
+        order: desc
+      offset: 0
+      limit: 2
+      select:
+        id: /id
+        svc: /service
+        score: /score
+  - id: formatted_digest
+    type: map
+    depends_on: [top_svc_tickets]
+    with:
+      from: top_svc_tickets
+      template: "#{{index}} {{item.id}}@{{item.svc}} ({{item.score}})"
+      join_separator: " | "
+outputs:
+  sql: sql_block
+  summary: summary_tag
+  bullets: bullets
+  digest: formatted_digest
+  first_id:
+    node: top_svc_tickets
+    pointer: /0/id
+`;
+
+  // Validate with capabilities: [] to prove extract & map require zero external workers.
+  const val = runtime.validate(pipelineYaml, { capabilities: [] });
+  assert.equal(val.nodes.find((n) => n.id === "extracted_json").execution, "local");
+  assert.equal(val.nodes.find((n) => n.id === "top_svc_tickets").execution, "local");
+
+  const report = await runtime.run(pipelineYaml);
+  assert.equal(report.succeeded, true);
+  assert.equal(report.outputs.sql, "SELECT id FROM tickets WHERE priority = 1;");
+  assert.equal(report.outputs.summary, "Two urgent service tickets identified.");
+  assert.deepEqual(JSON.parse(report.outputs.bullets), ["bullet alpha", "bullet beta"]);
+  assert.equal(report.outputs.first_id, "T-1");
+  assert.equal(report.outputs.digest, "#0 T-1@svc-auth (0.98) | #1 T-3@svc-router (0.91)");
+});
+
+test("supports suite defaults, Cartesian matrix sweeps, simulated duration_ms, node_fallback, and substring filter across runtime.eval() and CLI `dagobert eval -filter`", async () => {
+  const runtime = await loadRuntime();
+  const wfPath = path.join(repoRoot, "examples", "resilient-extract-map.yaml");
+  const suitePath = path.join(repoRoot, "examples", "resilient-extract-map.eval.yaml");
+  const wfYaml = await readFile(wfPath, "utf8");
+  const suiteYaml = await readFile(suitePath, "utf8");
+
+  // 1. WASM validate, plan, zero-key offline run, and full 8-case expanded matrix eval suite
+  const val = runtime.validate(wfYaml, {
+    capabilities: ["llm"],
+    inputs: { incident: "WASM latency check", mode: "offline" },
+  });
+  assert.equal(val.name, "resilient-extract-map");
+  assert.equal(val.budget.max_duration_ms, 10000);
+  assert.equal(val.nodes.find((n) => n.id === "llm_triage").on_error, "fallback");
+
+  const wasmOfflineRun = await runtime.run(wfYaml, {
+    capabilities: ["llm"],
+    inputs: { incident: "WASM latency check", mode: "offline" },
+  });
+  assert.equal(wasmOfflineRun.succeeded, true);
+  assert.equal(wasmOfflineRun.outputs.source, "offline-notes");
+  assert.equal(wasmOfflineRun.outputs.top_action_id, "ACT-102");
+  assert.equal(wasmOfflineRun.outputs.urgent_count, "2");
+
+  const fullWasmEval = runtime.eval(wfYaml, suiteYaml);
+  assert.equal(fullWasmEval.passed, true);
+  assert.equal(fullWasmEval.total_cases, 8);
+  assert.equal(fullWasmEval.passed_cases, 8);
+  assert.equal(fullWasmEval.fallbacks_used, 1);
+
+  // Substring filter selects only matching expanded matrix cases while still validating the full suite upfront.
+  const filteredWasmEval = runtime.eval(wfYaml, suiteYaml, { filter: "service=svc-auth" });
+  assert.equal(filteredWasmEval.passed, true);
+  assert.equal(filteredWasmEval.total_cases, 2);
+  assert.deepEqual(
+    filteredWasmEval.cases.map((c) => c.name),
+    [
+      "matrix-llm-prose-sweep [service=svc-auth, priority=1]",
+      "matrix-llm-prose-sweep [service=svc-auth, priority=2]",
+    ],
+  );
+
+  // Filter matching zero cases returns passed: true, total_cases: 0 cleanly.
+  const zeroMatchEval = runtime.eval(wfYaml, suiteYaml, { filter: "nonexistent-case-substring" });
+  assert.equal(zeroMatchEval.passed, true);
+  assert.equal(zeroMatchEval.total_cases, 0);
+
+  // 2. CLI validate, plan, graph, offline run -outputs-only, full eval, and `eval -filter` parity
+  const { stdout: cliValOut } = await execFileAsync(nativeBinPath, [
+    "validate",
+    "-input",
+    "incident=CLI check",
+    wfPath,
+  ]);
+  assert.match(cliValOut, /resilient-extract-map: valid \(12 nodes\)/);
+
+  const { stdout: cliPlanOut } = await execFileAsync(nativeBinPath, [
+    "plan",
+    "-format",
+    "json",
+    "-input",
+    "incident=CLI check",
+    wfPath,
+  ]);
+  const cliPlan = JSON.parse(cliPlanOut);
+  assert.equal(cliPlan.budget.max_duration_ms, 10000);
+  assert.equal(cliPlan.summary.local_nodes, 11);
+  assert.equal(cliPlan.summary.worker_nodes, 1);
+
+  const { stdout: cliRunOut } = await execFileAsync(nativeBinPath, [
+    "run",
+    "-outputs-only",
+    "-input",
+    "incident=CLI check",
+    wfPath,
+  ]);
+  const cliOutputs = JSON.parse(cliRunOut);
+  assert.equal(cliOutputs.source, "offline-notes");
+  assert.equal(cliOutputs.top_action_id, "ACT-102");
+
+  const { stdout: cliFullEvalOut } = await execFileAsync(nativeBinPath, [
+    "eval",
+    "-format",
+    "json",
+    suitePath,
+  ]);
+  const cliFullEval = JSON.parse(cliFullEvalOut);
+  assert.equal(cliFullEval.passed, true);
+  assert.equal(cliFullEval.total_cases, 8);
+  assert.equal(cliFullEval.fallbacks_used, 1);
+
+  const { stdout: cliFilteredOut } = await execFileAsync(nativeBinPath, [
+    "eval",
+    "-format=json",
+    "-filter",
+    "service=svc-gateway",
+    suitePath,
+  ]);
+  const cliFiltered = JSON.parse(cliFilteredOut);
+  assert.equal(cliFiltered.passed, true);
+  assert.equal(cliFiltered.total_cases, 2);
+  assert.deepEqual(
+    cliFiltered.cases.map((c) => c.name),
+    [
+      "matrix-llm-prose-sweep [service=svc-gateway, priority=1]",
+      "matrix-llm-prose-sweep [service=svc-gateway, priority=2]",
+    ],
+  );
+});
+

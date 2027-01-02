@@ -1,0 +1,149 @@
+# Declarative parameterized evaluation & fallback regression suite for
+# `examples/resilient-extract-map.yaml`.
+#
+# Exercises suite-level `defaults`, Cartesian `matrix` sweeps across services &
+# priorities, zero-hop `extract` (`json` + `fenced`) & `map` (`where`,
+# `sort_by`, `select`, `template`), `on_error: fallback` recovery assertions
+# (`fallbacks_used`, `node_fallback`), and simulated `duration_ms` deadline
+# budget enforcement (`budget.max_duration_ms`).
+#
+# Run offline (no API keys, network calls, or wall-clock sleeps):
+#   ./bin/dagobert eval examples/resilient-extract-map.eval.yaml
+#   ./bin/dagobert eval -filter "service=svc-auth" examples/resilient-extract-map.eval.yaml
+#   ./bin/dagobert eval -format json examples/resilient-extract-map.eval.yaml
+name: resilient-extract-map-suite
+description: Matrix regression suite for on_error fallbacks, max_duration_ms deadlines, and extract/map pipelines
+workflow: resilient-extract-map.yaml
+
+defaults:
+  inputs:
+    incident: "Elevated tail latency across scheduler and cache workers"
+    mode: llm
+  expect:
+    succeeded: true
+    budget_exceeded: false
+    max_duration_ms: 5000
+    fallbacks_used: 0
+
+cases:
+  - name: offline-fenced-extract-and-map
+    inputs:
+      mode: offline
+    expect:
+      max_total_tokens: 0
+      node_status:
+        offline_notes: succeeded
+        llm_triage: skipped
+        formatted_actions: succeeded
+        no_urgent_actions: skipped
+        verified_runbook: succeeded
+      outputs:
+        source: offline-notes
+        top_action_id: ACT-102
+        urgent_count: 2
+        digest:
+          starts_with: "- [P1] ACT-102 (svc-cache):"
+        runbook:
+          ends_with: "resilient-extract-map.eval.yaml"
+        actions:
+          is_empty: false
+
+  - name: matrix-llm-prose-sweep
+    matrix:
+      service: [svc-auth, svc-gateway]
+      priority: [1, 2]
+    mocks:
+      llm_triage:
+        duration_ms: 420
+        usage:
+          model: gpt-4o-mini
+          input_tokens: 180
+          output_tokens: 65
+        output: |
+          Sure — here is the structured incident triage for {{matrix.service}}:
+          {"source":"llm-primary","actions":[{"id":"MAT-01","service":"{{matrix.service}}","priority":{{matrix.priority}},"owner":"platform","summary":"Mitigate tail latency on {{matrix.service}}"},{"id":"MAT-02","service":"ui-portal","priority":4,"owner":"web","summary":"Low priority cosmetic notice"}]}
+    expect:
+      max_total_tokens: 300
+      max_duration_ms: 1000
+      node_status:
+        llm_triage: succeeded
+        formatted_actions: succeeded
+        no_urgent_actions: skipped
+        verified_runbook: skipped
+      node_fallback:
+        llm_triage: false
+      outputs:
+        source: llm-primary
+        top_action_id: MAT-01
+        urgent_count: 1
+        digest:
+          starts_with: "- [P{{matrix.priority}}] MAT-01 ({{matrix.service}}):"
+        runbook: none
+
+  - name: primary-llm-outage-recovers-via-fallback
+    mocks:
+      llm_triage:
+        failure: "503 upstream provider unavailable"
+        duration_ms: 350
+    expect:
+      fallbacks_used: 1
+      max_duration_ms: 1500
+      node_status:
+        llm_triage: succeeded
+        formatted_actions: succeeded
+        verified_runbook: succeeded
+      node_fallback:
+        llm_triage: true
+        extracted_payload: false
+      outputs:
+        source: emergency-fallback
+        top_action_id: FB-900
+        urgent_count: 1
+        digest:
+          starts_with: "- [P1] FB-900 (svc-oncall):"
+        runbook:
+          ends_with: "resilient-extract-map.yaml"
+
+  - name: empty-urgent-filter-takes-is-empty-branch
+    mocks:
+      llm_triage:
+        duration_ms: 210
+        output: |
+          All urgent svc-* items are resolved; remaining backlog:
+          ```json
+          {
+            "source": "llm-primary",
+            "actions": [
+              {"id": "LOW-01", "service": "svc-billing", "priority": 4, "owner": "finops", "summary": "Quarterly archive cleanup"},
+              {"id": "LOW-02", "service": "ui-marketing", "priority": 1, "owner": "growth", "summary": "Non-svc banner copy update"}
+            ]
+          }
+          ```
+    expect:
+      node_status:
+        formatted_actions: skipped
+        no_urgent_actions: succeeded
+      outputs:
+        source: llm-primary
+        top_action_id: none
+        urgent_count: 0
+        digest: "No urgent svc-* actions required."
+        actions:
+          is_empty: true
+
+  - name: deadline-exceeded-halts-without-fallback
+    mocks:
+      llm_triage:
+        failure: "upstream hung beyond deadline"
+        duration_ms: 6000
+    expect:
+      succeeded: false
+      budget_exceeded: "max_duration_ms"
+      max_duration_ms: 15000
+      fallbacks_used: 0
+      node_status:
+        llm_triage: failed
+        extracted_payload: skipped
+        formatted_actions: skipped
+      node_fallback:
+        llm_triage: false

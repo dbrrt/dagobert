@@ -1,0 +1,263 @@
+# Showcases declarative per-node failure recovery (`on_error: fallback`),
+# workflow wall-clock deadline budgets (`budget.max_duration_ms`), zero-hop
+# structured prose & fenced code block extraction (`type: extract`), JSON array
+# filtering/sorting/projection/formatting (`type: map`), recursive JSON Schema
+# `guard` verification, extended `when` predicates (`starts_with`, `ends_with`,
+# `is_empty`), and parameterized matrix regression testing via
+# `examples/resilient-extract-map.eval.yaml`.
+#
+# Validate, inspect waves, export DAG, or run offline (zero API keys needed):
+#   ./bin/dagobert validate -input incident="Tail latency spike" examples/resilient-extract-map.yaml
+#   ./bin/dagobert plan -input incident="Tail latency spike" examples/resilient-extract-map.yaml
+#   ./bin/dagobert graph -format mermaid examples/resilient-extract-map.yaml
+#   ./bin/dagobert run \
+#     -input incident="Tail latency spike" \
+#     -outputs-only \
+#     examples/resilient-extract-map.yaml
+#
+# Run the companion offline matrix evaluation & fallback regression suite:
+#   ./bin/dagobert eval examples/resilient-extract-map.eval.yaml
+#   ./bin/dagobert eval -filter matrix-llm-prose-sweep examples/resilient-extract-map.eval.yaml
+name: resilient-extract-map
+
+budget:
+  max_input_tokens: 4000
+  max_output_tokens: 1500
+  max_total_tokens: 5000
+  max_duration_ms: 10000
+
+inputs:
+  incident:
+    type: string
+    required: true
+    description: Incident report or conversational triage notes
+  mode:
+    type: string
+    default: offline
+    description: Triage source ("offline" zero-key fenced notes or "llm" model triage with on_error fallback)
+
+nodes:
+  - id: offline_notes
+    type: template
+    cache: true
+    when:
+      input: mode
+      equals: offline
+    with:
+      template: |
+        Conversational triage notes for incident: {{inputs.incident}}
+
+        ```json
+        {
+          "source": "offline-notes",
+          "actions": [
+            {"id": "ACT-101", "service": "svc-scheduler", "priority": 2, "owner": "core", "summary": "Verify max_duration_ms deadline timer cancellation"},
+            {"id": "ACT-102", "service": "svc-cache", "priority": 1, "owner": "storage", "summary": "Ensure fallback_used outputs bypass SHA-256 Cache.put"},
+            {"id": "ACT-103", "service": "docs-portal", "priority": 4, "owner": "docs", "summary": "Refresh architecture overview"}
+          ]
+        }
+        ```
+
+        ```sh
+        ./bin/dagobert eval examples/resilient-extract-map.eval.yaml
+        ```
+
+  - id: llm_triage
+    type: llm
+    cache: true
+    when:
+      input: mode
+      equals: llm
+    timeout_ms: 4000
+    retry:
+      max_attempts: 2
+      backoff_ms: 150
+      max_backoff_ms: 600
+    on_error:
+      policy: fallback
+      fallback: |
+        Primary LLM unavailable after retries; emitting emergency fallback runbook:
+
+        ```json
+        {
+          "source": "emergency-fallback",
+          "actions": [
+            {"id": "FB-900", "service": "svc-oncall", "priority": 1, "owner": "sre", "summary": "Page primary on-call and inspect upstream LLM provider health"}
+          ]
+        }
+        ```
+
+        ```sh
+        ./bin/dagobert validate examples/resilient-extract-map.yaml
+        ```
+    with:
+      provider: openai
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      system: "Return triage findings in a ```json block with {source, actions:[{id, service, priority, owner, summary}]}."
+      prompt: "Triage incident: {{inputs.incident}}"
+      temperature: 0.0
+
+  - id: raw_triage
+    type: coalesce
+    depends_on: [llm_triage, offline_notes]
+    join: any
+    with:
+      prefer: [llm_triage, offline_notes]
+      require_non_empty: true
+
+  - id: extracted_payload
+    type: extract
+    cache: true
+    depends_on: [raw_triage]
+    with:
+      from: raw_triage
+      mode: json
+
+  - id: runbook_script
+    type: extract
+    cache: true
+    depends_on: [raw_triage]
+    with:
+      from: raw_triage
+      mode: fenced
+      language: sh
+      required: false
+      default: ""
+
+  - id: verified_payload
+    type: guard
+    cache: true
+    depends_on: [extracted_payload]
+    with:
+      from: extracted_payload
+      forbid: ["OPENAI_API_KEY", "sk-"]
+      schema:
+        type: object
+        required: [source, actions]
+        additionalProperties: false
+        properties:
+          source:
+            type: string
+            enum: [offline-notes, llm-primary, emergency-fallback]
+          actions:
+            type: array
+            items:
+              type: object
+              required: [id, service, priority, owner, summary]
+              additionalProperties: false
+              properties:
+                id:
+                  type: string
+                  minLength: 3
+                service:
+                  type: string
+                  minLength: 2
+                priority:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                owner:
+                  type: string
+                  minLength: 2
+                summary:
+                  type: string
+                  minLength: 8
+
+  - id: urgent_svc_actions
+    type: map
+    cache: true
+    depends_on: [verified_payload]
+    with:
+      from: verified_payload
+      pointer: /actions
+      where:
+        - pointer: /priority
+          lte: 2
+        - pointer: /service
+          starts_with: "svc-"
+      sort_by:
+        pointer: /priority
+        order: asc
+      limit: 5
+      select:
+        id: /id
+        service: /service
+        priority: /priority
+        summary: /summary
+
+  - id: formatted_actions
+    type: map
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: false
+    with:
+      from: urgent_svc_actions
+      template: "- [P{{item.priority}}] {{item.id}} ({{item.service}}): {{item.summary}}"
+      join_separator: "\n"
+
+  - id: no_urgent_actions
+    type: template
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: true
+    with:
+      template: "No urgent svc-* actions required."
+
+  - id: action_digest
+    type: coalesce
+    depends_on: [formatted_actions, no_urgent_actions]
+    join: any
+    with:
+      prefer: [formatted_actions, no_urgent_actions]
+      require_non_empty: true
+
+  - id: verified_runbook
+    type: template
+    cache: true
+    depends_on: [runbook_script]
+    when:
+      node: runbook_script
+      ends_with: ".yaml"
+    with:
+      template: "{{runbook_script}}"
+
+  - id: action_stats
+    type: aggregate
+    cache: true
+    depends_on: [urgent_svc_actions]
+    when:
+      node: urgent_svc_actions
+      is_empty: false
+    with:
+      op: stats
+      from: urgent_svc_actions
+      value_pointer: /priority
+
+outputs:
+  source:
+    node: verified_payload
+    pointer: /source
+    description: Payload origin ("offline-notes", "llm-primary", or "emergency-fallback")
+  top_action_id:
+    node: urgent_svc_actions
+    pointer: /0/id
+    default: none
+    description: Highest-priority filtered svc-* action ID
+  urgent_count:
+    node: action_stats
+    pointer: /count
+    default: "0"
+    description: Number of urgent svc-* remediation actions
+  digest:
+    node: action_digest
+    description: Formatted Markdown bullet digest (or empty-queue message)
+  runbook:
+    node: verified_runbook
+    default: none
+    description: Extracted shell runbook command ending in .yaml
+  actions: urgent_svc_actions

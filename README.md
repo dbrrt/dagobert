@@ -4,10 +4,10 @@ Standalone LLM & DAG workflow orchestrator in Zig 0.16 for single-binary native 
 
 ## Highlights
 
-- **Validate upfront**: Strictly checks `budget`, typed `inputs`, `outputs`, `when` predicates, JSON Schema `guard` rules, DAG cycles, worker capabilities, and node `with` options before running. Unknown fields are errors.
-- **Deterministic sans-I/O core**: `src/Scheduler.zig` and `src/Cache.zig` drive bounded concurrency, token budget ceilings, RFC 6901 `when` branching, `join: any`, SHA-256 `cache: true` memoization, retries, cancelation, and atomic checkpoint/resume identically in native `std.Io` and `wasm32`.
-- **Zero-hop WASM + multiplexed workers**: Portable nodes (`template`, `json`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`) run in-memory inside `dagobert.wasm`; external nodes (`llm`, `embed`, `http`, `shell`, custom handlers) multiplex over Web Workers or authenticated `WebSocket` pools (`dagobert worker`).
-- **Offline CI evals, wave plans & traces**: `dagobert eval` / `runtime.eval()` runs mocked `.eval.yaml` regression suites offline; `dagobert plan` predicts execution waves; `dagobert graph` exports `mermaid`/`dot`/`json`; `-trace` emits sanitized Chrome/Perfetto timelines; secrets stay strictly in env vars.
+- **Validate upfront**: Strictly checks `budget`, typed `inputs`, `outputs`, `when` predicates, `on_error` policies, JSON Schema `guard` rules, DAG cycles, worker capabilities, and node `with` options before running. Unknown fields are errors.
+- **Deterministic sans-I/O core**: `src/Scheduler.zig` and `src/Cache.zig` drive bounded concurrency, token & `max_duration_ms` budget ceilings, RFC 6901 `when` branching, `join: any`, SHA-256 `cache: true` memoization, retries, non-caching `on_error: fallback` recovery, cancelation, and atomic checkpoint/resume identically in native `std.Io` and `wasm32`.
+- **Zero-hop WASM + multiplexed workers**: Portable nodes (`template`, `json`, `extract`, `map`, `guard`, `coalesce`, `rank`, `switch`, `chunk`, `aggregate`) run in-memory inside `dagobert.wasm`; external nodes (`llm`, `embed`, `http`, `shell`, custom handlers) multiplex over Web Workers or authenticated `WebSocket` pools (`dagobert worker`).
+- **Offline CI evals, wave plans & traces**: `dagobert eval` / `runtime.eval()` runs mocked `.eval.yaml` regression suites (with `defaults`, Cartesian `matrix` sweeps, simulated `duration_ms`, and `-filter`); `dagobert plan` predicts execution waves; `dagobert graph` exports `mermaid`/`dot`/`json`; `-trace` emits sanitized Chrome/Perfetto timelines; secrets stay strictly in env vars.
 
 ## Quick start
 
@@ -19,6 +19,7 @@ make build
 ./bin/dagobert plan -input query="token budgets" examples/hybrid-chunk-rag.yaml
 ./bin/dagobert graph -format mermaid examples/hybrid-chunk-rag.yaml
 ./bin/dagobert eval examples/hybrid-chunk-rag.eval.yaml
+./bin/dagobert eval -filter "service=svc-auth" examples/resilient-extract-map.eval.yaml
 ./bin/dagobert run -input query="token budgets" -outputs-only examples/hybrid-chunk-rag.yaml
 ./bin/dagobert run -concurrency 4 -cache run.cache.json -checkpoint run.cp.json -trace run.trace.json examples/portable-pipeline.yaml
 
@@ -38,7 +39,7 @@ await pool.connectWebSocket("ws://127.0.0.1:7070", { token: process.env.DAGOBERT
 
 runtime.validate(workflowYaml, { capabilities: pool.capabilities(), inputs });
 const plan = runtime.plan(workflowYaml, { capabilities: pool.capabilities(), inputs });
-const evalReport = runtime.eval(workflowYaml, suiteYaml);
+const evalReport = runtime.eval(workflowYaml, suiteYaml, { filter: "" });
 const report = await runtime.run(workflowYaml, { pool, inputs, cache: true, trace: true });
 ```
 
@@ -46,11 +47,11 @@ Run `make test-web` for the Node 20+ WASM/worker integration suite, or serve the
 
 ## Workflow & `.eval.yaml` format
 
-See `examples/` (`portable-pipeline.yaml`, `resilient-pipeline.yaml`, `conditional-router.yaml`, `semantic-rag.yaml`, `hybrid-chunk-rag.yaml`, `hybrid-chunk-rag.eval.yaml`) for complete runnable pipelines.
+See `examples/` (`portable-pipeline.yaml`, `resilient-pipeline.yaml`, `conditional-router.yaml`, `semantic-rag.yaml`, `hybrid-chunk-rag.{yaml,eval.yaml}`, `resilient-extract-map.{yaml,eval.yaml}`) for complete runnable pipelines.
 
 ```yaml
 name: mini-rag
-budget: { max_input_tokens: 4000, max_output_tokens: 1500, max_total_tokens: 5000 }
+budget: { max_input_tokens: 4000, max_output_tokens: 1500, max_total_tokens: 5000, max_duration_ms: 15000 }
 inputs:
   query: { type: string, required: true }
 nodes:
@@ -81,8 +82,8 @@ outputs:
   answer: { node: verified, pointer: /answer }
 ```
 
-- **Node policies**: `depends_on`, `join: all | any`, `when` (`node` or `input`, optional RFC 6901 `pointer`, and `equals` / `not_equals` / `contains` / `in` / `exists` / `gt` / `gte` / `lt` / `lte`), `cache: true`, `timeout_ms`, `retry` (`max_attempts`, `backoff_ms`, `max_backoff_ms`).
-- **Offline `.eval.yaml` suites**: Declare `workflow`, optional `share_cache: true`, and `cases` with `inputs`, per-node `mocks` (`output`, `failure`, `usage`), and `expect` (`succeeded`, `budget_exceeded`, `max_total_tokens`, `node_status`, `outputs`).
+- **Node policies**: `depends_on`, `join: all | any`, `when` (`node` or `input`, optional RFC 6901 `pointer`, and `equals` / `not_equals` / `contains` / `starts_with` / `ends_with` / `is_empty` / `in` / `exists` / `gt` / `gte` / `lt` / `lte`), `cache: true`, `timeout_ms`, `retry` (`max_attempts`, `backoff_ms`, `max_backoff_ms`), `on_error` (`policy: fail | fallback`, `fallback`).
+- **Offline `.eval.yaml` suites**: Declare `workflow`, optional `share_cache: true`, suite-wide `defaults` (`inputs`, `mocks`), and `cases` with optional `matrix` Cartesian sweeps (`{{matrix.<axis>}}`), `inputs`, per-node `mocks` (`output`, `failure`, `usage`, `duration_ms`), and `expect` (`succeeded`, `budget_exceeded`, `max_total_tokens`, `max_duration_ms`, `fallbacks_used`, `node_status`, `node_fallback`, `outputs`). Filter cases via `-filter <substring>` or `runtime.eval(..., { filter })`.
 
 ## Built-in node types
 
@@ -90,6 +91,8 @@ outputs:
 | --- | --- | --- |
 | `template` | Zero-hop | `{{node_id}}` / `{{inputs.key}}` / `{{vars.key}}` substitution (`template`, `vars`, `strict`, `trim`) |
 | `json` | Zero-hop | RFC 6901 pointer extraction or object merge (`from`, `pointer`, `merge`, `stringify`, `raw`) |
+| `extract` | Zero-hop | Structured JSON, fenced block, delimiter & line extractor (`from` or `text`, `mode: json\|fenced\|between\|lines`, `language`, `start`/`end`, `occurrence`, `index`, `strip`) |
+| `map` | Zero-hop | JSON array filter, sort, slice & projection (`from`, `pointer`, `where`, `sort_by`, `order`, `offset`, `limit`, `select`/`extract_pointer`/`template`, `join_separator`, `max_bytes`) |
 | `guard` | Zero-hop | Policy, format & recursive JSON Schema assertion (`from`, `not_empty`, `contains`, `forbid`, `max_bytes`, `format`, `schema`) |
 | `coalesce` | Zero-hop | Branch selector for `join: any` diamonds (`prefer`, `default`, `require_non_empty`, `format`) |
 | `rank` | Zero-hop | Top-K vector (`cosine`, `dot`, `euclidean`) & lexical (`bm25`, `jaccard`) retrieval (`query`/`query_from`, `candidates`/`candidates_from`, `top_k`, `min_score`) |
