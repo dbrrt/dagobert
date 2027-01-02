@@ -315,6 +315,8 @@ test("orchestrates hybrid WASM + live native `dagobert worker` over multiplexed 
     assert.ok(pool.capabilities().includes("llm"));
     assert.ok(pool.capabilities().includes("rank"));
     assert.ok(pool.capabilities().includes("switch"));
+    assert.ok(pool.capabilities().includes("chunk"));
+    assert.ok(pool.capabilities().includes("aggregate"));
 
     const hybridYaml = `
 name: wasm-plus-native-ws
@@ -392,6 +394,43 @@ outputs:
     );
     assert.equal(remoteRankSwitch.succeeded, true);
     assert.equal(remoteRankSwitch.outputs.winner, "c2");
+
+    // Verify `chunk` and `aggregate` also execute remotely on `dagobert worker` when excluded from localTypes.
+    const remoteChunkAgg = await runtime.run(
+      `
+name: remote-chunk-aggregate
+nodes:
+  - id: doc
+    type: template
+    with:
+      template: "# Intro\\nAlpha paragraph.\\n\\n## Details\\nBeta paragraph."
+  - id: parts
+    type: chunk
+    depends_on: [doc]
+    with:
+      from: doc
+      strategy: markdown
+      max_chars: 120
+      id_prefix: md
+  - id: combined
+    type: aggregate
+    depends_on: [parts]
+    with:
+      op: stats
+      from: parts
+      value_pointer: /end
+outputs:
+  chunk_count:
+    node: combined
+    pointer: /count
+`,
+      {
+        pool,
+        localTypes: ["template", "json", "guard", "coalesce", "rank", "switch"],
+      },
+    );
+    assert.equal(remoteChunkAgg.succeeded, true);
+    assert.equal(remoteChunkAgg.outputs.chunk_count, "2");
   } finally {
     pool.close();
     child.kill("SIGTERM");
@@ -1385,4 +1424,615 @@ outputs:
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("evaluates numeric when predicates (gt, gte, lt, lte) at runtime and statically in runtime.plan() & runtime.graph()", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: numeric-when-wasm
+inputs:
+  threshold:
+    type: number
+    default: 0.75
+  score_json:
+    type: json
+    default: { score: 0.82 }
+nodes:
+  - id: high_input
+    type: template
+    when:
+      input: threshold
+      gte: 0.75
+    with:
+      template: "high-threshold"
+  - id: low_input
+    type: template
+    when:
+      input: threshold
+      lt: 0.75
+    with:
+      template: "low-threshold"
+  - id: metric
+    type: template
+    with:
+      template: "{{inputs.score_json}}"
+  - id: above_gt
+    type: template
+    depends_on: [metric]
+    when:
+      node: metric
+      pointer: /score
+      gt: 0.80
+    with:
+      template: "above-0.80"
+  - id: at_or_below_lte
+    type: template
+    depends_on: [metric]
+    when:
+      node: metric
+      pointer: /score
+      lte: 0.80
+    with:
+      template: "lte-0.80"
+  - id: chosen
+    type: coalesce
+    depends_on: [above_gt, at_or_below_lte]
+    join: any
+    with:
+      prefer: [above_gt, at_or_below_lte]
+outputs:
+  tier: high_input
+  result: chosen
+`;
+
+  // Static dry-run plan resolves numeric `when.input` (`high_input` -> run, `low_input` -> skip_condition).
+  const planHigh = runtime.plan(wfYaml, { inputs: { threshold: 0.75 } });
+  const planById = Object.fromEntries(planHigh.nodes.map((n) => [n.id, n]));
+  assert.equal(planById.high_input.action, "run");
+  assert.equal(planById.low_input.action, "skip_condition");
+  assert.equal(planById.above_gt.action, "conditional");
+
+  const planLow = runtime.plan(wfYaml, { inputs: { threshold: 0.5 } });
+  const planLowById = Object.fromEntries(planLow.nodes.map((n) => [n.id, n]));
+  assert.equal(planLowById.high_input.action, "skip_condition");
+  assert.equal(planLowById.low_input.action, "run");
+
+  // Mermaid and JSON graph exports expose numeric operators cleanly.
+  const mermaid = runtime.graph(wfYaml, { format: "mermaid" });
+  assert.match(mermaid, /metric\/score &gt; 0\.8/);
+  const graphJson = JSON.parse(runtime.graph(wfYaml, { format: "json" }));
+  const gtNode = graphJson.nodes.find((n) => n.id === "above_gt");
+  assert.equal(gtNode.when.op, "gt");
+  assert.equal(gtNode.when.summary, "metric/score > 0.8");
+
+  // Runtime execution takes `above_gt` when score=0.82 and `at_or_below_lte` when score=0.80.
+  const r1 = await runtime.run(wfYaml);
+  assert.equal(r1.succeeded, true);
+  assert.equal(r1.outputs.tier, "high-threshold");
+  assert.equal(r1.outputs.result, "above-0.80");
+
+  const r2 = await runtime.run(wfYaml, {
+    inputs: { threshold: 0.9, score_json: { score: 0.8 } },
+  });
+  assert.equal(r2.succeeded, true);
+  assert.equal(r2.outputs.result, "lte-0.80");
+});
+
+test("enforces workflow budget: token ceilings in WASM, halts downstream dispatches, and exempts SHA-256 cache hits", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: wasm-budget-guard
+budget:
+  max_input_tokens: 100
+  max_output_tokens: 80
+  max_total_tokens: 120
+inputs:
+  prompt:
+    type: string
+    default: "first"
+nodes:
+  - id: step_a
+    type: llm
+    cache: true
+    with:
+      model: mock-gpt
+      prompt: "{{inputs.prompt}}"
+  - id: step_b
+    type: llm
+    depends_on: [step_a]
+    with:
+      model: mock-gpt
+      prompt: "Followup {{step_a}}"
+`;
+
+  const val = runtime.validate(wfYaml, { capabilities: ["llm"] });
+  assert.deepEqual(val.budget, {
+    max_input_tokens: 100,
+    max_output_tokens: 80,
+    max_total_tokens: 120,
+  });
+  const planObj = runtime.plan(wfYaml, { capabilities: ["llm"] });
+  assert.deepEqual(planObj.budget, val.budget);
+
+  // 1. Over-budget run: step_a consumes 90 + 45 = 135 > max_total_tokens (120) -> step_b must NEVER execute!
+  let stepBCalls = 0;
+  const budgetEvents = [];
+  const overReport = await runtime.run(wfYaml, {
+    onEvent: (ev) => {
+      if (ev.type === "budget_exceeded") budgetEvents.push(ev.reason);
+    },
+    handlers: {
+      llm: async (req) => {
+        if (req.nodeId === "step_b") stepBCalls += 1;
+        return {
+          output: "step-a-heavy",
+          usage: { model: "mock-gpt", input_tokens: 90, output_tokens: 45 },
+        };
+      },
+    },
+  });
+  assert.equal(overReport.succeeded, false);
+  assert.match(overReport.budgetExceeded, /max_total_tokens/);
+  assert.equal(budgetEvents.length, 1);
+  assert.equal(stepBCalls, 0);
+  const overById = Object.fromEntries(overReport.results.map((r) => [r.node, r]));
+  assert.equal(overById.step_a.status, "succeeded");
+  assert.equal(overById.step_b.status, "skipped");
+
+  // 2. Cache-hit zero-token exemption: run 1 consumes 50+20=70 on step_a and 30+15=45 on step_b (115 <= 120).
+  //    On run 2 with warm cache, step_a is a SHA-256 cache hit (0 tokens!), so even if step_b now consumes 80+30=110,
+  //    cumulative run tokens stay at 110 <= 120 and the workflow succeeds!
+  const cacheStore = { version: 1, entries: [] };
+  let stepBHeavy = false;
+  const handlers = {
+    llm: async (req) => {
+      if (req.nodeId === "step_a") {
+        return {
+          output: "cached-a",
+          usage: { model: "mock-gpt", input_tokens: 50, output_tokens: 20 },
+        };
+      }
+      return {
+        output: "live-b",
+        usage: stepBHeavy
+          ? { model: "mock-gpt", input_tokens: 80, output_tokens: 30 }
+          : { model: "mock-gpt", input_tokens: 30, output_tokens: 15 },
+      };
+    },
+  };
+
+  const run1 = await runtime.run(wfYaml, { handlers, cache: cacheStore });
+  assert.equal(run1.succeeded, true);
+  assert.equal(run1.budgetExceeded, null);
+  assert.equal(run1.totalInputTokens + run1.totalOutputTokens, 115);
+
+  stepBHeavy = true;
+  const run2 = await runtime.run(wfYaml, { handlers, cache: cacheStore });
+  assert.equal(run2.succeeded, true);
+  assert.equal(run2.cached, 1);
+  assert.equal(run2.budgetExceeded, null);
+  assert.equal(run2.totalInputTokens + run2.totalOutputTokens, 110);
+});
+
+test("validates recursive JSON Schema in guard nodes and rejects undeclared guard.with.from references upfront", async () => {
+  const runtime = await loadRuntime();
+
+  // Upfront validation rejects guard.with.from referencing a node not in depends_on.
+  assert.throws(
+    () =>
+      runtime.validate(`
+name: bad-guard-from
+nodes:
+  - id: a
+    type: template
+    with: { template: '{"x":1}' }
+  - id: b
+    type: guard
+    with:
+      from: a
+      schema:
+        type: object
+`),
+    /from.*depends_on|unknown/i,
+  );
+
+  const schemaWf = `
+name: wasm-recursive-schema-guard
+inputs:
+  payload:
+    type: json
+nodes:
+  - id: emit
+    type: template
+    with:
+      template: "{{inputs.payload}}"
+  - id: check
+    type: guard
+    depends_on: [emit]
+    with:
+      from: emit
+      schema:
+        type: object
+        required: [status, score, tags]
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            enum: [ok, fallback]
+          score:
+            type: number
+            minimum: 0
+            maximum: 1
+          tags:
+            type: array
+            minItems: 1
+            maxItems: 3
+            items:
+              type: string
+              minLength: 2
+`;
+
+  const passRun = await runtime.run(schemaWf, {
+    inputs: {
+      payload: { status: "ok", score: 0.91, tags: ["zig", "wasm"] },
+    },
+  });
+  assert.equal(passRun.succeeded, true);
+
+  const failRun = await runtime.run(schemaWf, {
+    inputs: {
+      payload: { status: "ok", score: 1.5, tags: ["zig"] },
+    },
+  });
+  assert.equal(failRun.succeeded, false);
+  const checkRes = failRun.results.find((r) => r.node === "check");
+  assert.equal(checkRes.status, "failed");
+  assert.match(checkRes.error, /\/score|maximum/);
+});
+
+test("executes zero-hop chunk -> rank and multi-branch aggregate (flatten + dedupe_pointer, stats, vote) inside WASM", async () => {
+  const runtime = await loadRuntime();
+
+  const pipelineYaml = `
+name: wasm-chunk-rank-aggregate
+nodes:
+  - id: markdown_doc
+    type: template
+    with:
+      template: |
+        # Guide
+        ## Memory Safety
+        ThreadSanitizer verifies Scheduler.zig single-owner state transitions.
+
+        ## WASM Portability
+        \`\`\`zig
+        export fn dagobert_eval() u32 { return 1; }
+        \`\`\`
+        Portable chunk and aggregate run zero-hop in WebAssembly linear memory.
+  - id: md_chunks
+    type: chunk
+    depends_on: [markdown_doc]
+    with:
+      from: markdown_doc
+      strategy: markdown
+      max_chars: 260
+      id_prefix: doc
+  - id: fixed_chunks
+    type: chunk
+    depends_on: [markdown_doc]
+    with:
+      from: markdown_doc
+      strategy: fixed
+      max_chars: 90
+      overlap: 20
+      id_prefix: fx
+  - id: bm25_hits
+    type: rank
+    depends_on: [md_chunks]
+    with:
+      metric: bm25
+      query: "WebAssembly zero-hop chunk aggregate"
+      candidates_from: md_chunks
+      top_k: 2
+      output_format: results
+  - id: jaccard_hits
+    type: rank
+    depends_on: [md_chunks]
+    with:
+      metric: jaccard
+      query: "WebAssembly zero-hop chunk"
+      candidates_from: md_chunks
+      top_k: 2
+      output_format: results
+  - id: deduped
+    type: aggregate
+    depends_on: [bm25_hits, jaccard_hits]
+    with:
+      op: flatten
+      sources: [bm25_hits, jaccard_hits]
+      dedupe_pointer: /id
+  - id: metrics
+    type: aggregate
+    depends_on: [deduped]
+    with:
+      op: stats
+      from: deduped
+      value_pointer: /score
+  - id: judge_a
+    type: template
+    with: { template: '{"verdict":"approve"}' }
+  - id: judge_b
+    type: template
+    with: { template: '{"verdict":"reject"}' }
+  - id: judge_c
+    type: template
+    with: { template: '{"verdict":"approve"}' }
+  - id: consensus
+    type: aggregate
+    depends_on: [judge_a, judge_b, judge_c]
+    with:
+      op: vote
+      sources: [judge_a, judge_b, judge_c]
+      value_pointer: /verdict
+outputs:
+  best_chunk:
+    node: deduped
+    pointer: /0/id
+  best_heading:
+    node: deduped
+    pointer: /0/item/heading
+  unique_count:
+    node: metrics
+    pointer: /count
+  verdict:
+    node: consensus
+    pointer: /winner
+  verdict_count:
+    node: consensus
+    pointer: /count
+`;
+
+  const report = await runtime.run(pipelineYaml);
+  assert.equal(report.succeeded, true);
+  assert.equal(report.outputs.best_chunk, "doc-2");
+  assert.equal(report.outputs.best_heading, "Guide > WASM Portability");
+  assert.equal(report.outputs.unique_count, "2");
+  assert.equal(report.outputs.verdict, "approve");
+  assert.equal(report.outputs.verdict_count, "2");
+
+  const fixedArr = JSON.parse(report.results.find((r) => r.node === "fixed_chunks").output);
+  assert.ok(fixedArr.length >= 3);
+  assert.equal(fixedArr[1].start, fixedArr[0].end - 20);
+});
+
+test("runs offline evaluation suites via runtime.eval() in WASM and CLI `dagobert eval` (json, text, exit code 1 on failure)", async () => {
+  const runtime = await loadRuntime();
+  const wfYaml = `
+name: eval-target
+budget:
+  max_total_tokens: 100
+inputs:
+  topic:
+    type: string
+    default: zig
+nodes:
+  - id: ask
+    type: llm
+    cache: true
+    with:
+      model: gpt-4o-mini
+      prompt: "Summarize {{inputs.topic}}"
+  - id: check
+    type: guard
+    depends_on: [ask]
+    with:
+      from: ask
+      schema:
+        type: object
+        required: [summary, score]
+        properties:
+          summary: { type: string }
+          score: { type: number }
+outputs:
+  summary:
+    node: check
+    pointer: /summary
+  score:
+    node: check
+    pointer: /score
+`;
+
+  const passingSuite = `
+name: wasm-eval-pass
+workflow: wf.yaml
+share_cache: true
+cases:
+  - name: mocked-first-call
+    inputs:
+      topic: budgets
+    mocks:
+      ask:
+        output:
+          summary: "Budgets enforce deterministic ceilings"
+          score: 0.95
+        usage:
+          input_tokens: 40
+          output_tokens: 20
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 70
+      node_status:
+        ask: succeeded
+        check: succeeded
+      outputs:
+        summary:
+          contains: "deterministic"
+        score:
+          gte: 0.9
+  - name: shared-cache-second-call
+    inputs:
+      topic: budgets
+    mocks:
+      ask:
+        failure: "should be bypassed by shared SHA-256 cache"
+    expect:
+      succeeded: true
+      max_total_tokens: 0
+      outputs:
+        score:
+          gte: 0.9
+`;
+
+  // 1. WASM runtime.eval() structured JSON & human-readable text formats
+  const wasmReport = runtime.eval(wfYaml, passingSuite);
+  assert.equal(wasmReport.passed, true);
+  assert.equal(wasmReport.passed_cases, 2);
+  assert.equal(wasmReport.failed_cases, 0);
+  assert.equal(wasmReport.cases[0].total_tokens, 60);
+  assert.equal(wasmReport.cases[1].total_tokens, 0);
+  assert.equal(wasmReport.cases[1].cached, 1);
+
+  const wasmText = runtime.eval(wfYaml, passingSuite, { format: "text" });
+  assert.match(wasmText, /eval suite: wasm-eval-pass/);
+  assert.match(wasmText, /\[PASS\] mocked-first-call/);
+  assert.match(wasmText, /2\/2 passed/);
+
+  // Failing expectation returns structured report with passed === false (not throwing).
+  const failingSuite = `
+name: wasm-eval-fail
+cases:
+  - name: wrong-score
+    mocks:
+      ask:
+        output: { summary: "low", score: 0.3 }
+    expect:
+      succeeded: true
+      outputs:
+        score:
+          gte: 0.9
+`;
+  const wasmFail = runtime.eval(wfYaml, failingSuite);
+  assert.equal(wasmFail.passed, false);
+  assert.equal(wasmFail.failed_cases, 1);
+  assert.equal(wasmFail.cases[0].failures[0].kind, "output");
+  assert.equal(wasmFail.cases[0].failures[0].target, "score");
+
+  // Unmocked non-portable worker node in WASM throws DagobertError upfront.
+  assert.throws(
+    () =>
+      runtime.eval(
+        wfYaml,
+        `
+name: missing-mock
+cases:
+  - name: unmocked
+    expect:
+      succeeded: true
+`,
+      ),
+    DagobertError,
+  );
+
+  // 2. CLI `dagobert eval` (-format json, -format text, and non-zero exit code on failing assertion)
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "dagobert-eval-cli-"));
+  const wfFile = path.join(tmpDir, "wf.yaml");
+  const passFile = path.join(tmpDir, "pass.eval.yaml");
+  const failFile = path.join(tmpDir, "fail.eval.yaml");
+
+  await writeFile(wfFile, wfYaml, "utf8");
+  await writeFile(passFile, passingSuite, "utf8");
+  await writeFile(failFile, `workflow: wf.yaml\n${failingSuite}`, "utf8");
+
+  try {
+    const { stdout: cliJsonOut } = await execFileAsync(nativeBinPath, [
+      "eval",
+      "-format",
+      "json",
+      passFile,
+    ]);
+    const cliReport = JSON.parse(cliJsonOut);
+    assert.equal(cliReport.passed, true);
+    assert.equal(cliReport.passed_cases, 2);
+
+    const { stdout: cliTextOut } = await execFileAsync(nativeBinPath, [
+      "eval",
+      "-format",
+      "text",
+      passFile,
+    ]);
+    assert.match(cliTextOut, /2\/2 passed/);
+
+    // Failing suite exits with code 1 while still emitting the JSON report on stdout!
+    let failedExit = null;
+    try {
+      await execFileAsync(nativeBinPath, ["eval", "-format=json", failFile]);
+    } catch (err) {
+      failedExit = err;
+    }
+    assert.ok(failedExit, "expected dagobert eval to exit non-zero on failing expectations");
+    assert.equal(failedExit.code, 1);
+    const failedCliReport = JSON.parse(failedExit.stdout);
+    assert.equal(failedCliReport.passed, false);
+    assert.equal(failedCliReport.failed_cases, 1);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("validates, plans, runs offline, and evaluates examples/hybrid-chunk-rag.{yaml,eval.yaml} across WASM and CLI", async () => {
+  const runtime = await loadRuntime();
+  const wfPath = path.join(repoRoot, "examples", "hybrid-chunk-rag.yaml");
+  const suitePath = path.join(repoRoot, "examples", "hybrid-chunk-rag.eval.yaml");
+  const wfYaml = await readFile(wfPath, "utf8");
+  const suiteYaml = await readFile(suitePath, "utf8");
+
+  // 1. WASM zero-key offline execution + full 4-case runtime.eval() suite
+  const wasmRun = await runtime.run(wfYaml, {
+    capabilities: ["llm"],
+    inputs: {
+      query: "How does heading-aware markdown chunking work?",
+      audience: "engineer",
+      mode: "offline",
+    },
+  });
+  assert.equal(wasmRun.succeeded, true);
+  assert.equal(wasmRun.outputs.status, "grounded");
+  assert.equal(wasmRun.outputs.top_chunk_id, "sec-2");
+  assert.match(wasmRun.outputs.answer, /Document Chunking/);
+
+  const wasmEval = runtime.eval(wfYaml, suiteYaml);
+  assert.equal(wasmEval.passed, true);
+  assert.equal(wasmEval.total_cases, 4);
+  assert.equal(wasmEval.passed_cases, 4);
+
+  // 2. CLI validate, plan, offline run -outputs-only, and eval on examples/hybrid-chunk-rag.{yaml,eval.yaml}
+  const { stdout: valOut } = await execFileAsync(nativeBinPath, [
+    "validate",
+    "-input",
+    "query=token budgets",
+    wfPath,
+  ]);
+  assert.match(valOut, /hybrid-chunk-rag: valid \(15 nodes\)/);
+
+  const { stdout: runOut } = await execFileAsync(nativeBinPath, [
+    "run",
+    "-outputs-only",
+    "-input",
+    "query=How do token budgets halt pending dispatches?",
+    wfPath,
+  ]);
+  const projected = JSON.parse(runOut);
+  assert.equal(projected.status, "grounded");
+  assert.equal(projected.top_chunk_id, "sec-1");
+
+  const { stdout: evalOut } = await execFileAsync(nativeBinPath, [
+    "eval",
+    "-format",
+    "json",
+    suitePath,
+  ]);
+  const cliEval = JSON.parse(evalOut);
+  assert.equal(cliEval.passed, true);
+  assert.equal(cliEval.passed_cases, 4);
 });

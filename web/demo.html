@@ -53,6 +53,55 @@
         border-color: var(--ok);
         color: var(--ok);
       }
+      .status-pill.warn {
+        border-color: var(--warn);
+        color: var(--warn);
+      }
+      .status-pill.fail {
+        border-color: var(--err);
+        color: var(--err);
+      }
+      .budget-banner {
+        padding: 9px 12px;
+        border-radius: 6px;
+        border: 1px solid var(--err);
+        background: rgba(248, 81, 73, 0.14);
+        color: #ffa198;
+        font-size: 0.83rem;
+        font-weight: 600;
+      }
+      .eval-cases {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .eval-case-card {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px 10px;
+        background: #0d1117;
+        font-size: 0.81rem;
+      }
+      .eval-case-card.pass {
+        border-color: var(--ok);
+      }
+      .eval-case-card.fail {
+        border-color: var(--err);
+      }
+      .eval-case-header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 8px;
+        font-weight: 600;
+      }
+      .eval-failures {
+        margin: 6px 0 0 16px;
+        padding: 0;
+        color: #ffa198;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.77rem;
+      }
       main {
         display: grid;
         grid-template-columns: minmax(340px, 1fr) minmax(360px, 1.15fr);
@@ -190,6 +239,7 @@
         <h2>Workflow YAML</h2>
         <div class="toolbar">
           <select id="presetSelect" aria-label="Preset workflow">
+            <option value="hybrid_chunk_rag">Preset: Hybrid Chunked RAG (Budget + Chunk + Aggregate + Schema Guard)</option>
             <option value="semantic_rag">Preset: Semantic RAG (Rank + Switch + Cache + Outputs)</option>
             <option value="portable">Preset: Zero-Hop Portable WASM</option>
             <option value="router">Preset: Parameterized Conditional Router</option>
@@ -209,6 +259,7 @@
             Memoization Cache
           </label>
           <span id="cacheStatus" class="status-pill">Cache: 0 entries</span>
+          <span id="budgetPill" class="status-pill">Budget: none</span>
           <button id="clearCacheBtn" type="button">Clear Cache</button>
           <button id="downloadTraceBtn" type="button" disabled>Download Trace JSON</button>
         </div>
@@ -220,6 +271,23 @@
           style="min-height: 74px"
           aria-label="Workflow runtime inputs JSON"
         >{}</textarea>
+        <div class="toolbar" style="justify-content: space-between">
+          <h2>Offline Eval Suite (.eval.yaml)</h2>
+          <div class="toolbar">
+            <select id="evalFormatSelect" aria-label="Eval output format">
+              <option value="json">Report (Cards + JSON)</option>
+              <option value="text">Report (Text)</option>
+            </select>
+            <button id="runEvalBtn" class="primary" type="button">Run Eval Suite</button>
+            <span id="evalSummaryPill" class="status-pill">Eval: idle</span>
+          </div>
+        </div>
+        <textarea
+          id="evalInput"
+          spellcheck="false"
+          style="min-height: 210px"
+          aria-label="Declarative offline evaluation suite YAML"
+        ></textarea>
         <div class="toolbar">
           <input
             id="wsUrl"
@@ -242,6 +310,7 @@
 
       <section class="card">
         <h2>Topological Plan &amp; Live Node State</h2>
+        <div id="budgetBanner" class="budget-banner" hidden></div>
         <div id="dagPlan" class="nodes"></div>
         <div class="toolbar" style="justify-content: space-between">
           <h2>Dry-Run Execution Wave Plan</h2>
@@ -260,6 +329,9 @@
           </select>
         </div>
         <pre id="graphBox"></pre>
+        <h2>Offline Eval Suite Results</h2>
+        <div id="evalCasesBox" class="eval-cases"></div>
+        <pre id="evalReportBox">Click "Run Eval Suite" to execute offline mocked regression cases inside WASM.</pre>
         <h2>Declared Workflow Outputs</h2>
         <pre id="outputsBox">No run outputs yet.</pre>
         <h2>Live Event &amp; Streaming Output</h2>
@@ -406,12 +478,204 @@ nodes:
     with:
       prefer: [deep_branch, fast_branch]
       format: json
-      - id: verify
+  - id: verify
     type: guard
     depends_on: [converged]
     with:
       not_empty: true
       format: json_object`,
+
+        hybrid_chunk_rag: `name: hybrid-chunk-rag
+budget:
+  max_input_tokens: 4000
+  max_output_tokens: 1500
+  max_total_tokens: 5000
+inputs:
+  query:
+    type: string
+    required: true
+  audience:
+    type: string
+    default: engineer
+  mode:
+    type: string
+    default: offline
+nodes:
+  - id: persona
+    type: switch
+    cache: true
+    with:
+      on: "{{inputs.audience}}"
+      cases:
+        engineer: "Focus on sans-I/O Zig state transitions, UTF-8 chunk spans, and zero-hop WASM parity."
+        executive: "Highlight deterministic token cost ceilings, memoized cache savings, and CI eval gates."
+      default: "Answer concisely using only the retrieved knowledge base chunks."
+  - id: kb_doc
+    type: template
+    cache: true
+    with:
+      template: |
+        # Architecture
+        ## Token Budgets
+        Workflow budget blocks enforce max_input_tokens, max_output_tokens, and max_total_tokens inside Scheduler.zig. When cumulative usage exceeds any ceiling, pending dispatches halt and cached hits add zero tokens.
+
+        ## Document Chunking
+        The portable chunk executor splits UTF-8 text via fixed, sentences, paragraphs, or heading-aware markdown strategies while preserving hierarchical heading paths and fenced code blocks.
+
+        ## Multi-Branch Aggregation
+        The aggregate executor merges parallel branches with flatten and dedupe_pointer, summarizes scores via stats, or resolves ensemble consensus with deterministic majority vote.
+  - id: chunks
+    type: chunk
+    cache: true
+    depends_on: [kb_doc]
+    with:
+      from: kb_doc
+      strategy: markdown
+      max_chars: 280
+      id_prefix: sec
+  - id: bm25_hits
+    type: rank
+    cache: true
+    depends_on: [chunks]
+    with:
+      metric: bm25
+      query: "{{inputs.query}}"
+      candidates_from: chunks
+      top_k: 2
+      output_format: results
+  - id: jaccard_hits
+    type: rank
+    cache: true
+    depends_on: [chunks]
+    with:
+      metric: jaccard
+      query: "{{inputs.query}}"
+      candidates_from: chunks
+      top_k: 2
+      output_format: results
+  - id: merged_hits
+    type: aggregate
+    cache: true
+    depends_on: [bm25_hits, jaccard_hits]
+    with:
+      op: flatten
+      sources: [bm25_hits, jaccard_hits]
+      dedupe_pointer: /id
+  - id: score_stats
+    type: aggregate
+    cache: true
+    depends_on: [merged_hits]
+    with:
+      op: stats
+      from: merged_hits
+      value_pointer: /score
+  - id: confident_hits
+    type: json
+    cache: true
+    depends_on: [merged_hits, score_stats]
+    when:
+      node: score_stats
+      pointer: /max
+      gte: 0.05
+    with:
+      from: merged_hits
+  - id: top_chunk_json
+    type: json
+    cache: true
+    depends_on: [confident_hits]
+    with:
+      from: confident_hits
+      pointer: /0/text
+      raw: false
+  - id: hit_count
+    type: json
+    cache: true
+    depends_on: [score_stats]
+    with:
+      from: score_stats
+      pointer: /count
+  - id: offline_synth
+    type: template
+    cache: true
+    depends_on: [persona, confident_hits, top_chunk_json, hit_count]
+    when:
+      input: mode
+      equals: offline
+    with:
+      template: '{"status":"grounded","mode":"offline","answer":{{top_chunk_json}},"confidence":0.88,"citations":{{hit_count}}}'
+  - id: llm_synth
+    type: mock_llm
+    cache: true
+    depends_on: [persona, confident_hits]
+    when:
+      input: mode
+      equals: llm
+    with:
+      model: browser-rag-json
+      prompt: "Answer {{inputs.query}} from {{confident_hits}}"
+  - id: low_score_fallback
+    type: template
+    cache: true
+    depends_on: [persona, score_stats]
+    when:
+      node: score_stats
+      pointer: /max
+      lt: 0.05
+    with:
+      template: '{"status":"fallback","mode":"fallback","answer":"No knowledge base section met the retrieval confidence threshold.","confidence":0.0,"citations":0}'
+  - id: selected_answer
+    type: coalesce
+    depends_on: [llm_synth, offline_synth, low_score_fallback]
+    join: any
+    with:
+      prefer: [llm_synth, offline_synth, low_score_fallback]
+      require_non_empty: true
+  - id: verified_answer
+    type: guard
+    depends_on: [selected_answer]
+    with:
+      from: selected_answer
+      schema:
+        type: object
+        required: [status, mode, answer, confidence, citations]
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            enum: [grounded, fallback]
+          mode:
+            type: string
+            enum: [offline, llm, fallback]
+          answer:
+            type: string
+            minLength: 12
+          confidence:
+            type: number
+            minimum: 0.0
+            maximum: 1.0
+          citations:
+            type: integer
+            minimum: 0
+outputs:
+  status:
+    node: verified_answer
+    pointer: /status
+  answer:
+    node: verified_answer
+    pointer: /answer
+  confidence:
+    node: verified_answer
+    pointer: /confidence
+  top_chunk_id:
+    node: merged_hits
+    pointer: /0/id
+    default: none
+  unique_hits:
+    node: score_stats
+    pointer: /count
+  max_score:
+    node: score_stats
+    pointer: /max`,
 
         semantic_rag: `name: browser-semantic-rag
 inputs:
@@ -506,6 +770,11 @@ outputs:
       };
 
       const PRESET_INPUTS = {
+        hybrid_chunk_rag: JSON.stringify(
+          { query: "How do token budgets halt pending dispatches?", audience: "engineer", mode: "offline" },
+          null,
+          2,
+        ),
         semantic_rag: JSON.stringify(
           { query: "How does zero-hop WebAssembly execution work?", audience: "engineer", mode: "lexical" },
           null,
@@ -516,6 +785,169 @@ outputs:
         hybrid: "{}",
         resilient: "{}",
         remote: "{}",
+      };
+
+      const PRESET_EVALS = {
+        hybrid_chunk_rag: `name: hybrid-chunk-rag-suite
+description: Offline regression suite for hybrid chunked-RAG, token budgets, and schema guards
+share_cache: true
+cases:
+  - name: high-confidence-llm-synthesis
+    inputs:
+      query: "How do token budgets halt pending dispatches?"
+      audience: executive
+      mode: llm
+    mocks:
+      llm_synth:
+        output:
+          status: grounded
+          mode: llm
+          answer: "Token budgets enforce max_input_tokens, max_output_tokens, and max_total_tokens in Scheduler.zig and halt pending dispatches when exceeded."
+          confidence: 0.94
+          citations: 2
+        usage:
+          model: gpt-4o-mini
+          input_tokens: 240
+          output_tokens: 55
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 350
+      node_status:
+        confident_hits: succeeded
+        llm_synth: succeeded
+        offline_synth: skipped
+        low_score_fallback: skipped
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        top_chunk_id: sec-1
+        confidence:
+          gte: 0.9
+        max_score:
+          gte: 0.05
+        answer:
+          contains: "Scheduler.zig"
+  - name: memoized-llm-cache-reuse
+    inputs:
+      query: "How do token budgets halt pending dispatches?"
+      audience: executive
+      mode: llm
+    mocks:
+      llm_synth:
+        failure: "must not execute when satisfied from shared SHA-256 cache"
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 0
+      node_status:
+        llm_synth: succeeded
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        confidence:
+          gte: 0.9
+  - name: offline-hybrid-dedupe-and-schema-guard
+    inputs:
+      query: "deduplicate parallel branches with flatten and dedupe_pointer"
+      audience: engineer
+      mode: offline
+    expect:
+      succeeded: true
+      max_total_tokens: 0
+      node_status:
+        offline_synth: succeeded
+        llm_synth: skipped
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        top_chunk_id: sec-3
+        unique_hits:
+          gte: 2
+  - name: low-score-numeric-when-fallback
+    inputs:
+      query: "zzzz_nonexistent_submarine_xylophone"
+      audience: operator
+      mode: llm
+    expect:
+      succeeded: true
+      max_total_tokens: 0
+      node_status:
+        confident_hits: skipped
+        llm_synth: skipped
+        low_score_fallback: succeeded
+        verified_answer: succeeded
+      outputs:
+        status: fallback
+        confidence:
+          lt: 0.05
+        max_score:
+          lt: 0.05`,
+        semantic_rag: `name: semantic-rag-suite
+share_cache: true
+cases:
+  - name: lexical-retrieval
+    inputs:
+      query: "zero-hop WebAssembly execution"
+      audience: engineer
+      mode: lexical
+    mocks:
+      synthesize: "Grounded answer on zero-hop WASM."
+    expect:
+      succeeded: true
+      outputs:
+        top_doc_id: doc-wasm
+        answer:
+          contains: "zero-hop WASM"`,
+        portable: `name: portable-wasm-suite
+cases:
+  - name: zero-hop-merge
+    expect:
+      succeeded: true
+      node_status:
+        summary: succeeded`,
+        router: `name: router-suite
+cases:
+  - name: fast-branch
+    inputs:
+      query: "Route offline"
+      tier: fast
+      limit: 4
+    expect:
+      succeeded: true
+      node_status:
+        fast_branch: succeeded
+        deep_branch: skipped
+        verify: succeeded`,
+        hybrid: `name: hybrid-worker-suite
+cases:
+  - name: mocked-draft
+    mocks:
+      draft: "WASM runs portable nodes with zero IPC."
+    expect:
+      succeeded: true
+      node_status:
+        verify: succeeded`,
+        resilient: `name: resilient-suite
+cases:
+  - name: mocked-recovery
+    mocks:
+      call:
+        output:
+          status: recovered
+    expect:
+      succeeded: true
+      node_status:
+        verify: succeeded`,
+        remote: `name: remote-http-suite
+cases:
+  - name: mocked-http
+    mocks:
+      fetch: "<html>ok</html>"
+    expect:
+      succeeded: true
+      node_status:
+        check: succeeded`,
       };
 
       const wasmStatus = document.getElementById("wasmStatus");
@@ -529,8 +961,16 @@ outputs:
       const cancelBtn = document.getElementById("cancelBtn");
       const cacheToggle = document.getElementById("cacheToggle");
       const cacheStatus = document.getElementById("cacheStatus");
+      const budgetPill = document.getElementById("budgetPill");
+      const budgetBanner = document.getElementById("budgetBanner");
       const clearCacheBtn = document.getElementById("clearCacheBtn");
       const downloadTraceBtn = document.getElementById("downloadTraceBtn");
+      const evalFormatSelect = document.getElementById("evalFormatSelect");
+      const runEvalBtn = document.getElementById("runEvalBtn");
+      const evalSummaryPill = document.getElementById("evalSummaryPill");
+      const evalInput = document.getElementById("evalInput");
+      const evalCasesBox = document.getElementById("evalCasesBox");
+      const evalReportBox = document.getElementById("evalReportBox");
       const connectWsBtn = document.getElementById("connectWsBtn");
       const wsUrl = document.getElementById("wsUrl");
       const wsToken = document.getElementById("wsToken");
@@ -544,8 +984,9 @@ outputs:
       const streamLog = document.getElementById("streamLog");
       const reportBox = document.getElementById("reportBox");
 
-      yamlInput.value = PRESETS.semantic_rag;
-      inputsJson.value = PRESET_INPUTS.semantic_rag;
+      yamlInput.value = PRESETS[presetSelect.value];
+      inputsJson.value = PRESET_INPUTS[presetSelect.value];
+      evalInput.value = PRESET_EVALS[presetSelect.value];
 
       function parseInputsEditor() {
         const raw = inputsJson.value.trim();
@@ -566,6 +1007,24 @@ outputs:
           mock_llm: async (req, { signal, emitChunk }) => {
             const wfQuery = req.workflowInputs.find((i) => i.node === "query")?.output;
             const prompt = req.inputs[0]?.output ?? wfQuery ?? "";
+            if (req.with.model === "browser-rag-json") {
+              const payload = JSON.stringify({
+                status: "grounded",
+                mode: "llm",
+                answer: `Simulated browser worker grounded response for: ${wfQuery ?? prompt}`,
+                confidence: 0.93,
+                citations: 2,
+              });
+              for (let i = 0; i < payload.length; i += 28) {
+                if (signal.aborted) throw new Error("canceled");
+                await new Promise((r) => setTimeout(r, 35));
+                emitChunk(payload.slice(i, i + 28));
+              }
+              return {
+                output: payload,
+                usage: { model: "browser-rag-json", input_tokens: 180, output_tokens: 42 },
+              };
+            }
             const tokens = [
               "Zig ",
               "compiles ",
@@ -618,6 +1077,7 @@ outputs:
       let activeAbort = null;
       let lastCheckpoint = null;
       let lastTrace = null;
+      let lastEvalExecuted = false;
       const sessionCache = { version: 1, entries: [] };
 
       function updateCacheStatus() {
@@ -628,9 +1088,63 @@ outputs:
       updateCacheStatus();
 
       function updateCaps() {
-        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
+        capsInfo.textContent = `Local in-WASM: template, json, guard, coalesce, rank, switch, chunk, aggregate | WorkerPool capabilities: ${pool.capabilities().join(", ") || "(none)"}`;
       }
       updateCaps();
+
+      function updateBudgetUI(budget, usage = null, budgetExceeded = null) {
+        budgetPill.className = "status-pill";
+        if (budgetExceeded) {
+          budgetBanner.hidden = false;
+          budgetBanner.textContent = `BUDGET EXCEEDED — ${budgetExceeded}`;
+        } else {
+          budgetBanner.hidden = true;
+          budgetBanner.textContent = "";
+        }
+
+        const hasCeiling =
+          budget &&
+          (budget.max_total_tokens != null ||
+            budget.max_input_tokens != null ||
+            budget.max_output_tokens != null);
+
+        if (!hasCeiling) {
+          if (usage) {
+            budgetPill.textContent = `Tokens: ${usage.in + usage.out} (no budget)`;
+          } else {
+            budgetPill.textContent = "Budget: none";
+          }
+          return;
+        }
+
+        if (!usage) {
+          const limits = [];
+          if (budget.max_total_tokens != null) limits.push(`total<=${budget.max_total_tokens}`);
+          if (budget.max_input_tokens != null) limits.push(`in<=${budget.max_input_tokens}`);
+          if (budget.max_output_tokens != null) limits.push(`out<=${budget.max_output_tokens}`);
+          budgetPill.textContent = `Budget: ${limits.join(", ")} tok`;
+          budgetPill.classList.add("ready");
+          return;
+        }
+
+        const totalUsed = usage.in + usage.out;
+        const totalCap = budget.max_total_tokens != null ? `/${budget.max_total_tokens}` : "";
+        const inCap = budget.max_input_tokens != null ? `/${budget.max_input_tokens}` : "";
+        const outCap = budget.max_output_tokens != null ? `/${budget.max_output_tokens}` : "";
+        budgetPill.textContent = `Budget: ${totalUsed}${totalCap} tok (in ${usage.in}${inCap}, out ${usage.out}${outCap})`;
+
+        if (budgetExceeded) {
+          budgetPill.classList.add("fail");
+        } else if (
+          (budget.max_total_tokens != null && totalUsed >= budget.max_total_tokens * 0.8) ||
+          (budget.max_input_tokens != null && usage.in >= budget.max_input_tokens * 0.8) ||
+          (budget.max_output_tokens != null && usage.out >= budget.max_output_tokens * 0.8)
+        ) {
+          budgetPill.classList.add("warn");
+        } else {
+          budgetPill.classList.add("ready");
+        }
+      }
 
       function renderGraphPreview() {
         if (!runtime) return;
@@ -660,7 +1174,10 @@ outputs:
         }
       }
 
-      function renderPlan(summary, statuses = {}) {
+      function renderPlan(summary, statuses = {}, preserveBudget = false) {
+        if (!preserveBudget) {
+          updateBudgetUI(summary.budget ?? null);
+        }
         dagPlan.textContent = "";
         for (const id of summary.order) {
           const node = summary.nodes.find((n) => n.id === id);
@@ -720,6 +1237,73 @@ outputs:
         streamLog.scrollTop = streamLog.scrollHeight;
       }
 
+      function resetEvalPanel() {
+        lastEvalExecuted = false;
+        evalCasesBox.textContent = "";
+        evalSummaryPill.className = "status-pill";
+        evalSummaryPill.textContent = "Eval: idle";
+        evalReportBox.textContent =
+          'Click "Run Eval Suite" to execute offline mocked regression cases inside WASM.';
+      }
+
+      function renderEvalCards(report) {
+        evalCasesBox.textContent = "";
+        for (const c of report.cases ?? []) {
+          const card = document.createElement("div");
+          card.className = `eval-case-card ${c.passed ? "pass" : "fail"}`;
+
+          const header = document.createElement("div");
+          header.className = "eval-case-header";
+          const title = document.createElement("span");
+          title.textContent = `${c.passed ? "PASS" : "FAIL"} · ${c.name}`;
+          const meta = document.createElement("span");
+          meta.style.color = "var(--muted)";
+          meta.style.fontWeight = "400";
+          meta.textContent = `tokens=${c.total_tokens} · cached=${c.cached}${c.budget_exceeded ? ` · budget=${c.budget_exceeded}` : ""}`;
+          header.appendChild(title);
+          header.appendChild(meta);
+          card.appendChild(header);
+
+          if (Array.isArray(c.failures) && c.failures.length > 0) {
+            const list = document.createElement("ul");
+            list.className = "eval-failures";
+            for (const f of c.failures) {
+              const li = document.createElement("li");
+              const label = [f.kind, f.target, f.pointer].filter(Boolean).join(" ");
+              li.textContent = `${label}: ${f.message} (expected=${f.expected}, actual=${f.actual})`;
+              list.appendChild(li);
+            }
+            card.appendChild(list);
+          }
+
+          evalCasesBox.appendChild(card);
+        }
+      }
+
+      function runEvalSuite() {
+        if (!runtime) return;
+        try {
+          const report = runtime.eval(yamlInput.value, evalInput.value);
+          lastEvalExecuted = true;
+          renderEvalCards(report);
+          evalSummaryPill.className = `status-pill ${report.passed ? "ready" : "fail"}`;
+          evalSummaryPill.textContent = `Eval: ${report.passed_cases}/${report.total_cases} passed`;
+          if (evalFormatSelect.value === "text") {
+            evalReportBox.textContent = runtime.eval(yamlInput.value, evalInput.value, {
+              format: "text",
+            });
+          } else {
+            evalReportBox.textContent = JSON.stringify(report, null, 2);
+          }
+        } catch (err) {
+          lastEvalExecuted = false;
+          evalCasesBox.textContent = "";
+          evalSummaryPill.className = "status-pill fail";
+          evalSummaryPill.textContent = "Eval: error";
+          evalReportBox.textContent = `Eval error: ${err.message}`;
+        }
+      }
+
       try {
         runtime = await Dagobert.load("../bin/dagobert.wasm");
         wasmStatus.textContent = "dagobert.wasm ABI v1 ready";
@@ -739,6 +1323,8 @@ outputs:
       presetSelect.addEventListener("change", () => {
         yamlInput.value = PRESETS[presetSelect.value];
         inputsJson.value = PRESET_INPUTS[presetSelect.value] ?? "{}";
+        evalInput.value = PRESET_EVALS[presetSelect.value] ?? "";
+        resetEvalPanel();
         lastCheckpoint = null;
         resumeBtn.disabled = true;
         if (runtime) {
@@ -753,6 +1339,14 @@ outputs:
           renderWavePlanPreview();
           renderGraphPreview();
         }
+      });
+
+      runEvalBtn.addEventListener("click", () => {
+        runEvalSuite();
+      });
+
+      evalFormatSelect.addEventListener("change", () => {
+        if (lastEvalExecuted) runEvalSuite();
       });
 
       graphFormatSelect.addEventListener("change", () => {
@@ -862,23 +1456,28 @@ outputs:
                 appendLog(`[start] ${ev.node} (${ev.nodeType}) -> worker`);
               } else if (ev.type === "node_chunk") {
                 streamLog.textContent += ev.delta;
+              } else if (ev.type === "budget_exceeded") {
+                budgetBanner.hidden = false;
+                budgetBanner.textContent = `BUDGET EXCEEDED — ${ev.reason}`;
+                budgetPill.className = "status-pill fail";
+                appendLog(`[budget_exceeded] ${ev.reason}`);
               } else if (ev.type === "node_cached") {
                 statuses[ev.node] = "cached";
-                renderPlan(summary, statuses);
+                renderPlan(summary, statuses, true);
                 appendLog(`[cached] ${ev.node} (SHA-256 memoization hit, 0 tokens)`);
               } else if (ev.type === "node_retrying") {
                 statuses[ev.node] = "retrying";
-                renderPlan(summary, statuses);
+                renderPlan(summary, statuses, true);
                 appendLog(
                   `[retry] ${ev.node} attempt ${ev.attempt}/${ev.maxAttempts} in ${ev.delayMs}ms (${ev.reason})`,
                 );
               } else if (ev.type === "node_skipped") {
                 statuses[ev.node] = "skipped";
-                renderPlan(summary, statuses);
+                renderPlan(summary, statuses, true);
                 appendLog(`[skipped] ${ev.node} (${ev.reason})`);
               } else if (ev.type === "node_succeeded" || ev.type === "node_failed") {
                 statuses[ev.node] = ev.result.status;
-                renderPlan(summary, statuses);
+                renderPlan(summary, statuses, true);
                 const attemptsNote =
                   ev.result.attempts && ev.result.attempts > 1
                     ? `, attempts=${ev.result.attempts}`
@@ -890,10 +1489,17 @@ outputs:
           const elapsed = (performance.now() - t0).toFixed(2);
           lastTrace = report.trace ?? null;
           downloadTraceBtn.disabled = !lastTrace;
+          updateBudgetUI(
+            summary.budget ?? null,
+            { in: report.totalInputTokens ?? 0, out: report.totalOutputTokens ?? 0 },
+            report.budgetExceeded ?? null,
+          );
           updateCacheStatus();
           renderWavePlanPreview();
           renderOutputs(report.outputs);
-          appendLog(`Done in ${elapsed} ms (cached=${report.cached})`);
+          appendLog(
+            `Done in ${elapsed} ms (cached=${report.cached}, tokens=${(report.totalInputTokens ?? 0) + (report.totalOutputTokens ?? 0)})`,
+          );
           reportBox.textContent = JSON.stringify(report, null, 2);
         } catch (err) {
           reportBox.textContent = `Execution error: ${err.message}`;

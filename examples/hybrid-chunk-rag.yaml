@@ -1,0 +1,253 @@
+# Showcases declarative workflow token `budget:` limits, zero-hop Markdown
+# document `chunk`ing, dual parallel `rank` retrieval (`bm25` + `jaccard`),
+# zero-hop `aggregate` fusion (`flatten` with `dedupe_pointer: /id` + `stats`),
+# numeric `when` branching (`gte` / `lt`), `switch` persona routing, recursive
+# JSON Schema `guard` assertions (`schema:`), SHA-256 `cache: true`, and
+# offline regression testing via `examples/hybrid-chunk-rag.eval.yaml`.
+#
+# Validate, inspect waves, or run offline (zero API keys needed):
+#   ./bin/dagobert validate -input query="How do token budgets protect DAG runs?" examples/hybrid-chunk-rag.yaml
+#   ./bin/dagobert plan -input query="How do token budgets protect DAG runs?" examples/hybrid-chunk-rag.yaml
+#   ./bin/dagobert run \
+#     -input query="How do token budgets protect DAG runs?" \
+#     -outputs-only \
+#     examples/hybrid-chunk-rag.yaml
+#
+# Run the companion offline evaluation & regression suite:
+#   ./bin/dagobert eval examples/hybrid-chunk-rag.eval.yaml
+#   ./bin/dagobert eval -format json examples/hybrid-chunk-rag.eval.yaml
+name: hybrid-chunk-rag
+
+budget:
+  max_input_tokens: 4000
+  max_output_tokens: 1500
+  max_total_tokens: 5000
+
+inputs:
+  query:
+    type: string
+    required: true
+    description: Question to answer against the chunked architecture knowledge base
+  audience:
+    type: string
+    default: engineer
+    description: Target reader persona ("engineer", "executive", or "operator")
+  mode:
+    type: string
+    default: offline
+    description: Synthesis mode ("offline" zero-key retrieval or "llm" OpenAI synthesis)
+
+nodes:
+  - id: persona
+    type: switch
+    cache: true
+    with:
+      on: "{{inputs.audience}}"
+      cases:
+        engineer: "Focus on sans-I/O Zig state transitions, UTF-8 chunk spans, and zero-hop WASM parity."
+        executive: "Highlight deterministic token cost ceilings, memoized cache savings, and CI eval gates."
+        operator: "Provide CLI invocation flags, budget diagnostics, and exit code behavior."
+      default: "Answer concisely using only the retrieved knowledge base chunks."
+
+  - id: kb_doc
+    type: template
+    cache: true
+    with:
+      template: |
+        # Architecture
+        ## Token Budgets
+        Workflow budget blocks enforce max_input_tokens, max_output_tokens, and max_total_tokens inside Scheduler.zig. When cumulative usage exceeds any ceiling, pending dispatches halt and cached hits add zero tokens.
+
+        ## Document Chunking
+        The portable chunk executor splits UTF-8 text via fixed, sentences, paragraphs, or heading-aware markdown strategies while preserving hierarchical heading paths and fenced code blocks.
+
+        ## Multi-Branch Aggregation
+        The aggregate executor merges parallel branches with flatten and dedupe_pointer, summarizes scores via stats, or resolves ensemble consensus with deterministic majority vote.
+
+        ## Offline Eval Suites
+        Declarative .eval.yaml suites mock external llm, embed, http, and shell nodes with deterministic outputs and token usage so CI pipelines verify DAG logic without live network calls or API keys.
+
+  - id: chunks
+    type: chunk
+    cache: true
+    depends_on: [kb_doc]
+    with:
+      from: kb_doc
+      strategy: markdown
+      max_chars: 280
+      id_prefix: sec
+
+  - id: bm25_hits
+    type: rank
+    cache: true
+    depends_on: [chunks]
+    with:
+      metric: bm25
+      query: "{{inputs.query}}"
+      candidates_from: chunks
+      top_k: 2
+      output_format: results
+
+  - id: jaccard_hits
+    type: rank
+    cache: true
+    depends_on: [chunks]
+    with:
+      metric: jaccard
+      query: "{{inputs.query}}"
+      candidates_from: chunks
+      top_k: 2
+      output_format: results
+
+  - id: merged_hits
+    type: aggregate
+    cache: true
+    depends_on: [bm25_hits, jaccard_hits]
+    with:
+      op: flatten
+      sources: [bm25_hits, jaccard_hits]
+      dedupe_pointer: /id
+
+  - id: score_stats
+    type: aggregate
+    cache: true
+    depends_on: [merged_hits]
+    with:
+      op: stats
+      from: merged_hits
+      value_pointer: /score
+
+  - id: confident_hits
+    type: json
+    cache: true
+    depends_on: [merged_hits, score_stats]
+    when:
+      node: score_stats
+      pointer: /max
+      gte: 0.05
+    with:
+      from: merged_hits
+
+  - id: top_chunk_json
+    type: json
+    cache: true
+    depends_on: [confident_hits]
+    with:
+      from: confident_hits
+      pointer: /0/text
+      raw: false
+
+  - id: hit_count
+    type: json
+    cache: true
+    depends_on: [score_stats]
+    with:
+      from: score_stats
+      pointer: /count
+
+  - id: offline_synth
+    type: template
+    cache: true
+    depends_on: [persona, confident_hits, top_chunk_json, hit_count]
+    when:
+      input: mode
+      equals: offline
+    with:
+      template: '{"status":"grounded","mode":"offline","answer":{{top_chunk_json}},"confidence":0.88,"citations":{{hit_count}}}'
+
+  - id: llm_synth
+    type: llm
+    cache: true
+    depends_on: [persona, confident_hits]
+    when:
+      input: mode
+      equals: llm
+    timeout_ms: 15000
+    retry:
+      max_attempts: 2
+      backoff_ms: 200
+      max_backoff_ms: 1000
+    with:
+      provider: openai
+      model: gpt-4o-mini
+      api_key_env: OPENAI_API_KEY
+      system: "{{persona}}"
+      prompt: "Return JSON {status, mode, answer, confidence, citations} answering '{{inputs.query}}' from: {{confident_hits}}"
+      temperature: 0.0
+      response_format:
+        type: json_object
+
+  - id: low_score_fallback
+    type: template
+    cache: true
+    depends_on: [persona, score_stats]
+    when:
+      node: score_stats
+      pointer: /max
+      lt: 0.05
+    with:
+      template: '{"status":"fallback","mode":"fallback","answer":"No knowledge base section met the retrieval confidence threshold.","confidence":0.0,"citations":0}'
+
+  - id: selected_answer
+    type: coalesce
+    depends_on: [llm_synth, offline_synth, low_score_fallback]
+    join: any
+    with:
+      prefer: [llm_synth, offline_synth, low_score_fallback]
+      require_non_empty: true
+
+  - id: verified_answer
+    type: guard
+    depends_on: [selected_answer]
+    with:
+      from: selected_answer
+      forbid: ["OPENAI_API_KEY", "sk-"]
+      schema:
+        type: object
+        required: [status, mode, answer, confidence, citations]
+        additionalProperties: false
+        properties:
+          status:
+            type: string
+            enum: [grounded, fallback]
+          mode:
+            type: string
+            enum: [offline, llm, fallback]
+          answer:
+            type: string
+            minLength: 12
+          confidence:
+            type: number
+            minimum: 0.0
+            maximum: 1.0
+          citations:
+            type: integer
+            minimum: 0
+
+outputs:
+  status:
+    node: verified_answer
+    pointer: /status
+    description: Answer grounding status ("grounded" or "fallback")
+  answer:
+    node: verified_answer
+    pointer: /answer
+    description: Schema-verified answer text
+  confidence:
+    node: verified_answer
+    pointer: /confidence
+    description: Synthesis confidence score in [0, 1]
+  top_chunk_id:
+    node: merged_hits
+    pointer: /0/id
+    default: none
+    description: Highest-ranked deduplicated Markdown section chunk ID
+  unique_hits:
+    node: score_stats
+    pointer: /count
+    description: Count of deduplicated chunks merged across BM25 and Jaccard
+  max_score:
+    node: score_stats
+    pointer: /max
+    description: Peak retrieval similarity score across hybrid rankers
+  payload: verified_answer

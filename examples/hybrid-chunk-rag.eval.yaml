@@ -1,0 +1,120 @@
+# Declarative offline evaluation & regression suite for `examples/hybrid-chunk-rag.yaml`.
+#
+# Exercises high-confidence LLM synthesis (mocked offline with token usage),
+# SHA-256 cross-case memoization (`share_cache: true`), zero-key offline hybrid
+# retrieval (`bm25` + `jaccard` + `aggregate`), low-score numeric `when`
+# fallback routing, and recursive JSON Schema `guard` verification.
+#
+# Run offline (no API keys or network calls):
+#   ./bin/dagobert eval examples/hybrid-chunk-rag.eval.yaml
+#   ./bin/dagobert eval -format json examples/hybrid-chunk-rag.eval.yaml
+name: hybrid-chunk-rag-suite
+description: Offline regression suite for hybrid chunked-RAG, token budgets, and schema guards
+workflow: hybrid-chunk-rag.yaml
+share_cache: true
+
+cases:
+  - name: high-confidence-llm-synthesis
+    inputs:
+      query: "How do token budgets halt pending dispatches?"
+      audience: executive
+      mode: llm
+    mocks:
+      llm_synth:
+        output:
+          status: grounded
+          mode: llm
+          answer: "Token budgets enforce max_input_tokens, max_output_tokens, and max_total_tokens in Scheduler.zig and halt pending dispatches when exceeded."
+          confidence: 0.94
+          citations: 2
+        usage:
+          model: gpt-4o-mini
+          input_tokens: 240
+          output_tokens: 55
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 350
+      node_status:
+        confident_hits: succeeded
+        llm_synth: succeeded
+        offline_synth: skipped
+        low_score_fallback: skipped
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        top_chunk_id: sec-1
+        confidence:
+          gte: 0.9
+        max_score:
+          gte: 0.05
+        answer:
+          contains: "Scheduler.zig"
+
+  - name: memoized-llm-cache-reuse
+    inputs:
+      query: "How do token budgets halt pending dispatches?"
+      audience: executive
+      mode: llm
+    mocks:
+      llm_synth:
+        failure: "must not execute when satisfied from shared SHA-256 cache"
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 0
+      node_status:
+        llm_synth: succeeded
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        confidence:
+          gte: 0.9
+        answer:
+          contains: "halt pending dispatches"
+
+  - name: offline-hybrid-dedupe-and-schema-guard
+    inputs:
+      query: "deduplicate parallel branches with flatten and dedupe_pointer"
+      audience: engineer
+      mode: offline
+    expect:
+      succeeded: true
+      max_total_tokens: 0
+      node_status:
+        confident_hits: succeeded
+        offline_synth: succeeded
+        llm_synth: skipped
+        low_score_fallback: skipped
+        verified_answer: succeeded
+      outputs:
+        status: grounded
+        top_chunk_id: sec-3
+        unique_hits:
+          gte: 2
+        answer:
+          contains: "Multi-Branch Aggregation"
+
+  - name: low-score-numeric-when-fallback
+    inputs:
+      query: "zzzz_nonexistent_submarine_xylophone"
+      audience: operator
+      mode: llm
+    expect:
+      succeeded: true
+      budget_exceeded: false
+      max_total_tokens: 0
+      node_status:
+        confident_hits: skipped
+        llm_synth: skipped
+        offline_synth: skipped
+        low_score_fallback: succeeded
+        verified_answer: succeeded
+      outputs:
+        status: fallback
+        confidence:
+          lt: 0.05
+        max_score:
+          lt: 0.05
+        answer:
+          contains: "No knowledge base section"
