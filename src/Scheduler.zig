@@ -89,11 +89,12 @@ pub const Report = struct {
     condition_skipped: usize = 0,
     cached: usize = 0,
     canceled: bool = false,
+    budget_exceeded: ?[]const u8 = null,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
 
     pub fn succeeded(r: Report) bool {
-        return r.failed == 0 and r.skipped == r.condition_skipped and !r.canceled;
+        return r.failed == 0 and r.skipped == r.condition_skipped and !r.canceled and r.budget_exceeded == null;
     }
 };
 
@@ -142,6 +143,9 @@ next_skip_event: usize = 0,
 running: usize = 0,
 pending_retries: usize = 0,
 canceled: bool = false,
+spent_input_tokens: u64 = 0,
+spent_output_tokens: u64 = 0,
+budget_exceeded: ?[]const u8 = null,
 
 pub fn init(
     arena: Allocator,
@@ -305,6 +309,19 @@ pub fn resumeFrom(
     s.next_ready = 0;
     s.skipped_events.clearRetainingCapacity();
     s.next_skip_event = 0;
+    s.spent_input_tokens = 0;
+    s.spent_output_tokens = 0;
+    s.budget_exceeded = null;
+    for (seeded) |maybe_res| {
+        if (maybe_res) |res| {
+            if (!res.cached) {
+                if (res.usage.input_tokens) |n| s.spent_input_tokens +|= n;
+                if (res.usage.output_tokens) |n| s.spent_output_tokens +|= n;
+            }
+        }
+    }
+    try s.checkBudget(arena);
+    if (s.budget_exceeded != null) return;
 
     var initial: std.ArrayList(usize) = .empty;
     for (s.graph.dependencies, s.waiting, 0..) |deps, *count, i| {
@@ -326,9 +343,9 @@ pub fn resumeFrom(
     }
 }
 
-/// Returns the next ready node if concurrency allows and the run is not canceled.
+/// Returns the next ready node if concurrency allows and the run is neither canceled nor over budget.
 pub fn next(s: *Scheduler, arena: Allocator) Allocator.Error!?Job {
-    if (s.canceled or s.running >= s.concurrency or s.next_ready >= s.ready.items.len) return null;
+    if (s.canceled or s.budget_exceeded != null or s.running >= s.concurrency or s.next_ready >= s.ready.items.len) return null;
     const index = s.ready.items[s.next_ready];
     s.next_ready += 1;
 
@@ -382,10 +399,14 @@ pub fn completeOutcome(
     if (model.len > 0) s.last_model[index] = model;
     if (raw.usage.input_tokens) |in_tok| {
         s.accum_input_tokens[index] = (s.accum_input_tokens[index] orelse 0) + in_tok;
+        s.spent_input_tokens +|= in_tok;
     }
     if (raw.usage.output_tokens) |out_tok| {
         s.accum_output_tokens[index] = (s.accum_output_tokens[index] orelse 0) + out_tok;
+        s.spent_output_tokens +|= out_tok;
     }
+    try s.checkBudget(arena);
+
     const usage: Executor.Usage = .{
         .model = s.last_model[index],
         .input_tokens = s.accum_input_tokens[index],
@@ -407,7 +428,7 @@ pub fn completeOutcome(
 
         const policy = s.wf.nodes[index].retry;
         const max_attempts = @max(@as(u32, 1), policy.max_attempts);
-        if (!s.canceled and attempt < max_attempts) {
+        if (!s.canceled and s.budget_exceeded == null and attempt < max_attempts) {
             const shift: u6 = @intCast(@min(attempt - 1, 62));
             const scaled = policy.backoff_ms *| (@as(u64, 1) << shift);
             const delay_ms = if (policy.max_backoff_ms) |cap| @min(scaled, cap) else scaled;
@@ -422,7 +443,7 @@ pub fn completeOutcome(
                 .reason = reason,
             } };
         }
-        if (!s.canceled) {
+        if (!s.canceled and s.budget_exceeded == null) {
             try s.notifyDependents(arena, index);
         }
         return .{ .finished = result };
@@ -436,7 +457,7 @@ pub fn completeOutcome(
         .attempts = attempt,
     };
     s.results[index] = result;
-    if (!s.canceled) {
+    if (!s.canceled and s.budget_exceeded == null) {
         try s.notifyDependents(arena, index);
     }
     return .{ .finished = result };
@@ -471,7 +492,7 @@ pub fn completeCached(
         .cached = true,
     };
     s.results[index] = result;
-    if (!s.canceled) {
+    if (!s.canceled and s.budget_exceeded == null) {
         try s.notifyDependents(arena, index);
     }
     return result;
@@ -500,9 +521,9 @@ pub fn complete(
 }
 
 /// Moves a retry-waiting node back onto the ready queue once its backoff timer
-/// expires. Returns false if the run was canceled while waiting.
+/// expires. Returns false if the run was canceled or over budget while waiting.
 pub fn releaseRetry(s: *Scheduler, arena: Allocator, index: usize) Allocator.Error!bool {
-    if (s.canceled or index >= s.retry_waiting.len or !s.retry_waiting[index]) return false;
+    if (s.canceled or s.budget_exceeded != null or index >= s.retry_waiting.len or !s.retry_waiting[index]) return false;
     s.retry_waiting[index] = false;
     s.pending_retries -= 1;
     s.results[index] = null;
@@ -517,10 +538,11 @@ pub fn cancel(s: *Scheduler) void {
     s.pending_retries = 0;
 }
 
-/// Fails all remaining in-flight nodes as `"canceled"`, for host environments
-/// (such as WASM) where an external abort immediately terminates worker tasks.
-pub fn abortInFlight(s: *Scheduler) void {
-    s.cancel();
+/// Terminates remaining in-flight worker nodes as `"canceled"` without setting
+/// `s.canceled` (for budget-exceeded halts in WASM host sessions).
+pub fn abortInFlightTasks(s: *Scheduler) void {
+    for (s.retry_waiting) |*w| w.* = false;
+    s.pending_retries = 0;
     for (s.in_flight, 0..) |*active, i| {
         if (!active.*) continue;
         active.* = false;
@@ -529,9 +551,21 @@ pub fn abortInFlight(s: *Scheduler) void {
             .node = s.wf.nodes[i].id,
             .status = .failed,
             .@"error" = "canceled",
+            .usage = .{
+                .model = s.last_model[i],
+                .input_tokens = s.accum_input_tokens[i],
+                .output_tokens = s.accum_output_tokens[i],
+            },
             .attempts = s.attempts[i],
         };
     }
+}
+
+/// Fails all remaining in-flight nodes as `"canceled"`, for host environments
+/// (such as WASM) where an external abort immediately terminates worker tasks.
+pub fn abortInFlight(s: *Scheduler) void {
+    s.cancel();
+    s.abortInFlightTasks();
 }
 
 /// Returns indices of currently running nodes.
@@ -550,8 +584,49 @@ pub fn activeIndices(s: *const Scheduler, arena: Allocator) Allocator.Error![]co
 /// True when no tasks are running, no retries are pending, and no further tasks can start.
 pub fn isDone(s: *const Scheduler) bool {
     if (s.running > 0) return false;
-    if (s.canceled) return true;
+    if (s.canceled or s.budget_exceeded != null) return true;
     return s.pending_retries == 0 and s.next_ready >= s.ready.items.len;
+}
+
+fn checkBudget(s: *Scheduler, arena: Allocator) Allocator.Error!void {
+    if (s.budget_exceeded != null) return;
+    const b = s.wf.budget orelse return;
+    if (b.max_input_tokens) |limit| {
+        if (s.spent_input_tokens > limit) {
+            s.budget_exceeded = try std.fmt.allocPrint(
+                arena,
+                "max_input_tokens budget exceeded ({d} > {d})",
+                .{ s.spent_input_tokens, limit },
+            );
+        }
+    }
+    if (s.budget_exceeded == null) {
+        if (b.max_output_tokens) |limit| {
+            if (s.spent_output_tokens > limit) {
+                s.budget_exceeded = try std.fmt.allocPrint(
+                    arena,
+                    "max_output_tokens budget exceeded ({d} > {d})",
+                    .{ s.spent_output_tokens, limit },
+                );
+            }
+        }
+    }
+    if (s.budget_exceeded == null) {
+        if (b.max_total_tokens) |limit| {
+            const total = s.spent_input_tokens +| s.spent_output_tokens;
+            if (total > limit) {
+                s.budget_exceeded = try std.fmt.allocPrint(
+                    arena,
+                    "max_total_tokens budget exceeded ({d} > {d})",
+                    .{ total, limit },
+                );
+            }
+        }
+    }
+    if (s.budget_exceeded != null) {
+        for (s.retry_waiting) |*w| w.* = false;
+        s.pending_retries = 0;
+    }
 }
 
 /// Snapshots all succeeded results so far in topological order.
@@ -569,7 +644,13 @@ pub fn checkpoint(s: *const Scheduler, arena: Allocator) Allocator.Error![]const
 pub fn finish(s: *const Scheduler, arena: Allocator) Allocator.Error!Report {
     std.debug.assert(s.running == 0);
     const ordered = try arena.alloc(Result, s.wf.nodes.len);
-    var report: Report = .{ .results = ordered, .canceled = s.canceled };
+    var report: Report = .{
+        .results = ordered,
+        .canceled = s.canceled,
+        .budget_exceeded = s.budget_exceeded,
+        .total_input_tokens = s.spent_input_tokens,
+        .total_output_tokens = s.spent_output_tokens,
+    };
     for (s.graph.order, ordered) |index, *out| {
         out.* = s.results[index] orelse .{ .node = s.wf.nodes[index].id, .status = .skipped };
         switch (out.status) {
@@ -581,10 +662,6 @@ pub fn finish(s: *const Scheduler, arena: Allocator) Allocator.Error!Report {
                 report.skipped += 1;
                 if (s.skip_kind[index] == .condition) report.condition_skipped += 1;
             },
-        }
-        if (!out.cached) {
-            if (out.usage.input_tokens) |n| report.total_input_tokens += n;
-            if (out.usage.output_tokens) |n| report.total_output_tokens += n;
         }
     }
     report.outputs = try s.resolveWorkflowOutputs(arena);
@@ -1578,4 +1655,90 @@ test "evaluates numeric when predicates gt gte lt lte over inputs and JSON point
             try testing.expectEqual(Status.skipped, res.status);
         }
     }
+}
+
+test "enforces workflow token budget sans-I/O, exempts cache hits, and trips upfront on over-budget checkpoint resume" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf: workflow.Workflow = .{
+        .name = "budget-dag",
+        .budget = .{ .max_total_tokens = 100 },
+        .nodes = &.{
+            .{ .id = "cached_step", .type = "llm", .cache = true },
+            .{ .id = "heavy_step", .type = "llm", .depends_on = &.{"cached_step"} },
+            .{ .id = "downstream", .type = "template", .depends_on = &.{"heavy_step"} },
+        },
+    };
+    const graph = try makeGraph(a, wf);
+
+    // 1. Cache hit spends 0 tokens; heavy_step spends 80 + 30 = 110 > 100 -> halts downstream!
+    var sched = try Scheduler.init(a, wf, graph, 2);
+    const j0 = (try sched.next(a)).?;
+    try testing.expectEqualStrings("cached_step", j0.node.id);
+    _ = try sched.completeCached(a, j0.index, "cached-answer", "gpt-4o");
+    try testing.expectEqual(@as(?[]const u8, null), sched.budget_exceeded);
+
+    const j1 = (try sched.next(a)).?;
+    try testing.expectEqualStrings("heavy_step", j1.node.id);
+    _ = try sched.complete(a, j1.index, .{
+        .output = "expensive",
+        .usage = .{ .model = "gpt-4o", .input_tokens = 80, .output_tokens = 30 },
+    });
+    try testing.expect(sched.budget_exceeded != null);
+    try testing.expect(std.mem.indexOf(u8, sched.budget_exceeded.?, "max_total_tokens budget exceeded (110 > 100)") != null);
+    try testing.expectEqual(null, try sched.next(a));
+    try testing.expect(sched.isDone());
+
+    const rep = try sched.finish(a);
+    try testing.expect(!rep.succeeded());
+    try testing.expect(!rep.canceled);
+    try testing.expectEqual(@as(usize, 0), rep.failed);
+    try testing.expectEqual(@as(usize, 1), rep.skipped);
+    try testing.expectEqual(@as(usize, 0), rep.condition_skipped);
+    try testing.expectEqual(@as(usize, 1), rep.cached);
+    try testing.expectEqual(@as(u64, 80), rep.total_input_tokens);
+    try testing.expectEqual(@as(u64, 30), rep.total_output_tokens);
+    try testing.expectEqualStrings(sched.budget_exceeded.?, rep.budget_exceeded.?);
+
+    // 2. Retry suppression when failed attempt exhausts max_input_tokens
+    const retry_wf: workflow.Workflow = .{
+        .name = "retry-budget",
+        .budget = .{ .max_input_tokens = 25 },
+        .nodes = &.{
+            .{ .id = "flaky", .type = "llm", .retry = .{ .max_attempts = 3, .backoff_ms = 10 } },
+        },
+    };
+    const retry_graph = try makeGraph(a, retry_wf);
+    var retry_sched = try Scheduler.init(a, retry_wf, retry_graph, 1);
+    const rj = (try retry_sched.next(a)).?;
+    const comp = try retry_sched.completeOutcome(a, rj.index, .{
+        .failure = "rate limit",
+        .usage = .{ .input_tokens = 30 },
+    });
+    try testing.expect(comp == .finished);
+    try testing.expect(retry_sched.isDone());
+    const retry_rep = try retry_sched.finish(a);
+    try testing.expect(!retry_rep.succeeded());
+    try testing.expect(std.mem.indexOf(u8, retry_rep.budget_exceeded.?, "max_input_tokens budget exceeded (30 > 25)") != null);
+
+    // 3. Wave 395: resumeFrom trips budget_exceeded upfront if seeded checkpoint already exceeds budget
+    var diag: []const u8 = "";
+    var resumed = try Scheduler.init(a, wf, graph, 2);
+    try resumed.resumeFrom(a, &.{
+        .{
+            .node = "cached_step",
+            .status = .succeeded,
+            .output = "seeded-a",
+            .usage = .{ .input_tokens = 90, .output_tokens = 25 },
+        },
+    }, &diag);
+    try testing.expect(resumed.budget_exceeded != null);
+    try testing.expectEqual(null, try resumed.next(a));
+    try testing.expect(resumed.isDone());
+    const resumed_rep = try resumed.finish(a);
+    try testing.expect(!resumed_rep.succeeded());
+    try testing.expectEqual(@as(usize, 2), resumed_rep.skipped);
+    try testing.expect(std.mem.indexOf(u8, resumed_rep.budget_exceeded.?, "115 > 100") != null);
 }

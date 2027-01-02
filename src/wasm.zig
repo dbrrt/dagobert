@@ -385,6 +385,7 @@ pub export fn dagobert_validate(
     return okJson(a, .{
         .ok = true,
         .name = wf.name,
+        .budget = wf.budget,
         .inputs = input_summaries,
         .outputs = output_summaries,
         .nodes = summaries,
@@ -806,6 +807,8 @@ pub export fn dagobert_session_new(
         .ok = true,
         .session = handle,
         .name = wf.name,
+        .budget = wf.budget,
+        .budget_exceeded = sess.scheduler.budget_exceeded,
         .total_nodes = wf.nodes.len,
     });
     return handle;
@@ -942,6 +945,7 @@ pub export fn dagobert_session_step(handle: u32) u32 {
         .ok = true,
         .done = sess.scheduler.isDone(),
         .running = sess.scheduler.running,
+        .budget_exceeded = sess.scheduler.budget_exceeded,
         .local_completed = local_completed.items,
         .cached_completed = cached_completed.items,
         .scheduled_retries = scheduled_retries.items,
@@ -1041,6 +1045,35 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
     var scratch: std.heap.ArenaAllocator = .init(wasm_gpa);
     defer scratch.deinit();
     const sa = scratch.allocator();
+    var cancel_ids: []const []const u8 = &.{};
+    if (sess.scheduler.budget_exceeded != null and sess.scheduler.running > 0) {
+        const active = sess.scheduler.activeIndices(sa) catch return failJson("out of memory");
+        const ids = sa.alloc([]const u8, active.len) catch return failJson("out of memory");
+        for (active, ids) |idx, *id| {
+            id.* = std.fmt.allocPrint(sa, "{d}-{d}", .{ sess.id, idx }) catch return failJson("out of memory");
+            if (sess.trace) |*tr| {
+                const act_start = sess.dispatch_start_us[idx];
+                const act_dur = @max(1, sess.clock_us -| act_start);
+                if (act_start + act_dur > sess.clock_us) sess.clock_us = act_start + act_dur;
+                const act_attempt: u32 = if (sess.dispatch_attempt[idx] > 0) sess.dispatch_attempt[idx] else 1;
+                tr.recordNodeAttempt(
+                    a,
+                    idx,
+                    sess.wf.nodes[idx].id,
+                    sess.wf.nodes[idx].type,
+                    act_attempt,
+                    act_start,
+                    act_dur,
+                    "canceled",
+                    "canceled",
+                    .{},
+                ) catch return failJson("out of memory");
+            }
+        }
+        sess.scheduler.abortInFlightTasks();
+        cancel_ids = ids;
+    }
+
     var skipped_nodes: std.ArrayList(Scheduler.SkipEvent) = .empty;
     while (sess.scheduler.takeSkipped()) |sk| {
         if (sess.trace) |*tr| {
@@ -1053,6 +1086,8 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
             .ok = true,
             .result = completed,
             .skipped_nodes = skipped_nodes.items,
+            .budget_exceeded = sess.scheduler.budget_exceeded,
+            .cancel_ids = cancel_ids,
             .done = sess.scheduler.isDone(),
             .running = sess.scheduler.running,
         }),
@@ -1060,6 +1095,8 @@ pub export fn dagobert_session_complete(handle: u32, result_ptr: [*]const u8, re
             .ok = true,
             .retry = r,
             .skipped_nodes = skipped_nodes.items,
+            .budget_exceeded = sess.scheduler.budget_exceeded,
+            .cancel_ids = cancel_ids,
             .done = sess.scheduler.isDone(),
             .running = sess.scheduler.running,
         }),
@@ -1206,6 +1243,8 @@ fn finalizeSessionTrace(sess: *Session, report: Scheduler.Report) Allocator.Erro
             if (st == .skipped and sess.scheduler.skip_kind[idx] != .condition) {
                 const reason = if (sess.scheduler.skip_kind[idx] == .dependency)
                     "upstream dependency failed"
+                else if (sess.scheduler.budget_exceeded) |b|
+                    b
                 else
                     "canceled";
                 try tr.recordSkip(a, idx, sess.wf.nodes[idx].id, sess.wf.nodes[idx].type, end_us, reason);
@@ -1261,6 +1300,7 @@ pub export fn dagobert_session_report(handle: u32) u32 {
         .condition_skipped = report.condition_skipped,
         .cached = report.cached,
         .canceled = report.canceled,
+        .budget_exceeded = report.budget_exceeded,
         .total_input_tokens = report.total_input_tokens,
         .total_output_tokens = report.total_output_tokens,
         .outputs = std.json.Value{ .object = outputs_obj },
@@ -1958,4 +1998,75 @@ test "records sanitized Chrome Trace Event spans in WASM sessions via dagobert_s
     try testing.expectEqual(@as(u32, 1), dagobert_session_report(h2));
     try testing.expectEqual(@as(u32, 1), dagobert_session_trace(h2));
     try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "\"cat\":\"cache\"") != null);
+}
+
+test "WASM validate surfaces budget and session enforces budget_exceeded canceling in-flight workers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const wf_yaml =
+        \\name: wasm-budget
+        \\budget:
+        \\  max_total_tokens: 50
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "first"
+        \\  - id: b
+        \\    type: llm
+        \\    with:
+        \\      model: gpt-4o-mini
+        \\      prompt: "parallel"
+        \\  - id: c
+        \\    type: template
+        \\    depends_on: [a]
+        \\    with:
+        \\      template: "after {{a}}"
+    ;
+
+    const caps = "[\"llm\"]";
+    try testing.expectEqual(@as(u32, 1), dagobert_validate(wf_yaml.ptr, wf_yaml.len, caps.ptr, caps.len));
+    const val = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expectEqual(@as(i64, 50), val.object.get("budget").?.object.get("max_total_tokens").?.integer);
+
+    const opts = "{\"capabilities\":[\"llm\"],\"trace\":true}";
+    const h = dagobert_session_new(wf_yaml.ptr, wf_yaml.len, opts.ptr, opts.len);
+    try testing.expect(h != 0);
+    defer dagobert_session_free(h);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_step(h));
+    const step = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    const dispatch = step.object.get("dispatch").?.array.items;
+    try testing.expectEqual(@as(usize, 2), dispatch.len);
+    const req_a = dispatch[0].object.get("id").?.string;
+    const req_b = dispatch[1].object.get("id").?.string;
+
+    // Node `a` completes with 60 tokens (> 50), tripping budget while `b` is still in flight.
+    const msg_a = try protocol.encodeServer(a, .{ .result = .{
+        .id = req_a,
+        .output = "done-a",
+        .duration_ms = 10,
+        .usage = .{ .model = "gpt-4o-mini", .input_tokens = 35, .output_tokens = 25 },
+    } });
+    try testing.expectEqual(@as(u32, 1), dagobert_session_complete(h, msg_a.ptr, msg_a.len));
+    const comp = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(comp.object.get("done").?.bool);
+    try testing.expectEqualStrings("max_total_tokens budget exceeded (60 > 50)", comp.object.get("budget_exceeded").?.string);
+    const cancel_ids = comp.object.get("cancel_ids").?.array.items;
+    try testing.expectEqual(@as(usize, 1), cancel_ids.len);
+    try testing.expectEqualStrings(req_b, cancel_ids[0].string);
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_report(h));
+    const rep = try std.json.parseFromSliceLeaky(std.json.Value, a, lastOutputSlice(), .{});
+    try testing.expect(!rep.object.get("succeeded").?.bool);
+    try testing.expect(!rep.object.get("canceled").?.bool);
+    try testing.expectEqualStrings("max_total_tokens budget exceeded (60 > 50)", rep.object.get("budget_exceeded").?.string);
+    try testing.expectEqual(@as(i64, 1), rep.object.get("failed").?.integer); // aborted `b`
+    try testing.expectEqual(@as(i64, 1), rep.object.get("skipped").?.integer); // unstarted `c`
+
+    try testing.expectEqual(@as(u32, 1), dagobert_session_trace(h));
+    try testing.expect(std.mem.indexOf(u8, lastOutputSlice(), "\"status\":\"budget_exceeded\"") != null);
 }

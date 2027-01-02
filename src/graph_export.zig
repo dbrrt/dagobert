@@ -328,6 +328,7 @@ fn renderJson(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allocat
     };
     const Payload = struct {
         name: []const u8,
+        budget: ?workflow.TokenBudget = null,
         inputs: []const JsonInput,
         outputs: []const JsonOutput,
         order: []const []const u8,
@@ -411,6 +412,7 @@ fn renderJson(arena: Allocator, wf: workflow.Workflow, graph: dag.Graph) Allocat
 
     return std.json.Stringify.valueAlloc(arena, Payload{
         .name = wf.name,
+        .budget = wf.budget,
         .inputs = inputs,
         .outputs = outputs,
         .order = order,

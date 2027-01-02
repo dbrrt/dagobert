@@ -6,6 +6,12 @@ export interface Usage {
   output_tokens?: number;
 }
 
+export interface TokenBudget {
+  max_input_tokens?: number;
+  max_output_tokens?: number;
+  max_total_tokens?: number;
+}
+
 export interface RetryPolicy {
   max_attempts?: number;
   backoff_ms?: number;
@@ -70,6 +76,7 @@ export interface TraceEventArgs {
   cached_nodes?: number;
   cached?: boolean;
   canceled?: boolean;
+  budget_exceeded?: string;
 }
 
 export interface TraceEvent {
@@ -96,6 +103,7 @@ export interface Report {
   conditionSkipped: number;
   cached: number;
   canceled: boolean;
+  budgetExceeded: string | null;
   totalInputTokens: number;
   totalOutputTokens: number;
   outputs: Record<string, string>;
@@ -119,6 +127,7 @@ export interface NodeSummary {
 
 export interface ValidationSummary {
   name: string;
+  budget: TokenBudget | null;
   inputs: InputSpec[];
   outputs: OutputSpec[];
   nodes: NodeSummary[];
@@ -141,6 +150,7 @@ export type DagobertEvent =
   | { type: "node_cached"; node: string; result: NodeResult }
   | { type: "node_succeeded"; node: string; execution: "local" | "worker"; result: NodeResult }
   | { type: "node_failed"; node: string; execution: "local" | "worker"; result: NodeResult }
+  | { type: "budget_exceeded"; reason: string }
   | { type: "checkpoint"; checkpoint: NodeResult[] };
 
 export interface HandlerRequest {
@@ -236,6 +246,7 @@ export interface ExecutionPlanSummary {
 
 export interface ExecutionPlan {
   name: string;
+  budget: TokenBudget | null;
   summary: ExecutionPlanSummary;
   inputs: PlannedInput[];
   outputs: PlannedOutput[];

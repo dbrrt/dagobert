@@ -523,12 +523,21 @@ fn cli(arena: Allocator, io: Io, args: Args, stdout: *Io.Writer, stderr: *Io.Wri
             }
             try stdout.flush();
             if (!report.succeeded()) {
-                problem.* = try std.fmt.allocPrint(arena, "workflow \"{s}\" {s}: {d} failed, {d} skipped", .{
-                    wf.name,
-                    if (report.canceled) "was canceled" else "did not complete",
-                    report.failed,
-                    report.skipped,
-                });
+                if (report.budget_exceeded) |reason| {
+                    problem.* = try std.fmt.allocPrint(arena, "workflow \"{s}\" exceeded token budget: {s} ({d} failed, {d} skipped)", .{
+                        wf.name,
+                        reason,
+                        report.failed,
+                        report.skipped,
+                    });
+                } else {
+                    problem.* = try std.fmt.allocPrint(arena, "workflow \"{s}\" {s}: {d} failed, {d} skipped", .{
+                        wf.name,
+                        if (report.canceled) "was canceled" else "did not complete",
+                        report.failed,
+                        report.skipped,
+                    });
+                }
                 return error.Reported;
             }
         },

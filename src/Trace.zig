@@ -29,6 +29,7 @@ pub const Args = struct {
     cached_nodes: ?usize = null,
     cached: ?bool = null,
     canceled: ?bool = null,
+    budget_exceeded: ?[]const u8 = null,
 
     pub fn jsonStringify(a: Args, jw: anytype) !void {
         try jw.beginObject();
@@ -92,6 +93,10 @@ pub const Args = struct {
         }
         if (a.canceled) |v| {
             try jw.objectField("canceled");
+            try jw.write(v);
+        }
+        if (a.budget_exceeded) |v| {
+            try jw.objectField("budget_exceeded");
             try jw.write(v);
         }
         try jw.endObject();
@@ -289,6 +294,8 @@ pub fn recordWorkflowSpan(
         .args = .{
             .status = if (report.canceled)
                 "canceled"
+            else if (report.budget_exceeded != null)
+                "budget_exceeded"
             else if (report.succeeded())
                 "succeeded"
             else
@@ -300,6 +307,7 @@ pub fn recordWorkflowSpan(
             .condition_skipped = report.condition_skipped,
             .cached_nodes = if (report.cached > 0) report.cached else null,
             .canceled = report.canceled,
+            .budget_exceeded = if (report.budget_exceeded) |b| try sanitizeText(arena, b) else null,
         },
     });
 }
@@ -357,4 +365,28 @@ test "serializes Chrome Trace Event Format spans, skips, retries, and usage with
     try testing.expectEqual(@as(i64, 42), evs[4].object.get("args").?.object.get("input_tokens").?.integer);
     try testing.expectEqualStrings("i", evs[5].object.get("ph").?.string);
     try testing.expectEqualStrings("succeeded", evs[6].object.get("args").?.object.get("status").?.string);
+    try testing.expect(evs[6].object.get("args").?.object.get("budget_exceeded") == null);
+}
+
+test "serializes budget_exceeded status and reason on workflow span when tripped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tr: Trace = .empty;
+    try tr.recordWorkflowSpan(a, "capped", 1_500, .{
+        .results = &.{},
+        .skipped = 2,
+        .total_input_tokens = 80,
+        .total_output_tokens = 50,
+        .budget_exceeded = "max_total_tokens budget exceeded (130 > 100)",
+    });
+
+    const json = try tr.toJson(a);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    const evs = parsed.object.get("traceEvents").?.array.items;
+    try testing.expectEqual(@as(usize, 1), evs.len);
+    const args = evs[0].object.get("args").?.object;
+    try testing.expectEqualStrings("budget_exceeded", args.get("status").?.string);
+    try testing.expectEqualStrings("max_total_tokens budget exceeded (130 > 100)", args.get("budget_exceeded").?.string);
 }

@@ -105,6 +105,7 @@ pub const Summary = struct {
 
 pub const Plan = struct {
     name: []const u8,
+    budget: ?workflow.TokenBudget = null,
     summary: Summary,
     inputs: []const PlannedInput,
     outputs: []const PlannedOutput,
@@ -402,6 +403,7 @@ pub fn build(
 
     return .{
         .name = wf.name,
+        .budget = wf.budget,
         .summary = summary,
         .inputs = planned_inputs,
         .outputs = planned_outputs,
@@ -450,6 +452,23 @@ fn renderText(arena: Allocator, plan: Plan) Allocator.Error![]const u8 {
             s.worker_nodes,
         },
     );
+
+    if (plan.budget) |b| {
+        try out.appendSlice(arena, "Budget:");
+        var first = true;
+        if (b.max_input_tokens) |n| {
+            try out.print(arena, "{s} max_input_tokens={d}", .{ if (first) "" else ",", n });
+            first = false;
+        }
+        if (b.max_output_tokens) |n| {
+            try out.print(arena, "{s} max_output_tokens={d}", .{ if (first) "" else ",", n });
+            first = false;
+        }
+        if (b.max_total_tokens) |n| {
+            try out.print(arena, "{s} max_total_tokens={d}", .{ if (first) "" else ",", n });
+        }
+        try out.append(arena, '\n');
+    }
 
     if (plan.inputs.len > 0) {
         try out.appendSlice(arena, "Inputs:\n");
@@ -677,6 +696,9 @@ test "predicts static numeric when.input skip cascades in execution plans" {
 
     const wf = try workflow.parse(a,
         \\name: numeric-plan
+        \\budget:
+        \\  max_input_tokens: 1500
+        \\  max_total_tokens: 2000
         \\inputs:
         \\  min_score: { type: number, default: 0.9 }
         \\nodes:
@@ -706,4 +728,16 @@ test "predicts static numeric when.input skip cascades in execution plans" {
     try testing.expectEqual(@as(usize, 1), plan.summary.run);
     try testing.expectEqualStrings("skip_condition", plan.nodes[0].action);
     try testing.expectEqualStrings("run", plan.nodes[1].action);
+    try testing.expectEqual(@as(u64, 1500), plan.budget.?.max_input_tokens.?);
+    try testing.expectEqual(@as(u64, 2000), plan.budget.?.max_total_tokens.?);
+
+    const txt = try formatPlan(a, plan, .text);
+    try testing.expect(std.mem.indexOf(u8, txt, "Budget: max_input_tokens=1500, max_total_tokens=2000\n") != null);
+
+    const js = try formatPlan(a, plan, .json);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, js, .{});
+    const budget_obj = parsed.object.get("budget").?.object;
+    try testing.expectEqual(@as(i64, 1500), budget_obj.get("max_input_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 2000), budget_obj.get("max_total_tokens").?.integer);
+    try testing.expect(budget_obj.get("max_output_tokens") == null);
 }

@@ -72,11 +72,36 @@ pub const WhenPredicate = struct {
     op: WhenOp,
 };
 
+/// Declarative workflow-wide token expenditure limits enforced sans-I/O by `Scheduler`.
+pub const TokenBudget = struct {
+    max_input_tokens: ?u64 = null,
+    max_output_tokens: ?u64 = null,
+    max_total_tokens: ?u64 = null,
+
+    pub fn jsonStringify(b: TokenBudget, jw: anytype) !void {
+        try jw.beginObject();
+        if (b.max_input_tokens) |v| {
+            try jw.objectField("max_input_tokens");
+            try jw.write(v);
+        }
+        if (b.max_output_tokens) |v| {
+            try jw.objectField("max_output_tokens");
+            try jw.write(v);
+        }
+        if (b.max_total_tokens) |v| {
+            try jw.objectField("max_total_tokens");
+            try jw.write(v);
+        }
+        try jw.endObject();
+    }
+};
+
 /// A named set of nodes forming a DAG, with optional typed workflow inputs and declared outputs.
 pub const Workflow = struct {
     name: []const u8,
     inputs: []const InputSpec = &.{},
     outputs: []const OutputSpec = &.{},
+    budget: ?TokenBudget = null,
     nodes: []const Node,
 };
 
@@ -119,6 +144,7 @@ pub fn parse(arena: Allocator, source: []const u8, diag: *[]const u8) Error!Work
             .name => wf.name = try decoder.string(entry.node, "name"),
             .inputs => wf.inputs = try decoder.inputSpecs(entry.node),
             .outputs => wf.outputs = try decoder.outputSpecs(entry.node),
+            .budget => wf.budget = try decoder.tokenBudget(entry.node),
             .nodes => {
                 const items = try decoder.sequence(entry.node, "nodes");
                 const nodes = try arena.alloc(Node, items.len);
@@ -789,6 +815,56 @@ const Decoder = struct {
         }
         return policy;
     }
+
+    fn tokenBudget(d: Decoder, source: *const yaml.Node) Error!TokenBudget {
+        const entries = try d.mapping(source, "budget");
+        var b: TokenBudget = .{};
+        for (entries, 0..) |entry, idx| {
+            for (entries[0..idx]) |prev| {
+                if (std.mem.eql(u8, prev.key, entry.key)) {
+                    return d.fail("line {d}: duplicate field \"{s}\" in budget", .{ entry.line, entry.key });
+                }
+            }
+            switch (std.meta.stringToEnum(std.meta.FieldEnum(TokenBudget), entry.key) orelse
+                return d.unknownField(entry, "budget")) {
+                .max_input_tokens => b.max_input_tokens = try d.positiveBudgetInt(entry.node, "budget.max_input_tokens"),
+                .max_output_tokens => b.max_output_tokens = try d.positiveBudgetInt(entry.node, "budget.max_output_tokens"),
+                .max_total_tokens => b.max_total_tokens = try d.positiveBudgetInt(entry.node, "budget.max_total_tokens"),
+            }
+        }
+        if (b.max_input_tokens == null and b.max_output_tokens == null and b.max_total_tokens == null) {
+            return d.fail(
+                "line {d}: budget must specify at least one of max_input_tokens, max_output_tokens, or max_total_tokens",
+                .{source.line},
+            );
+        }
+        if (b.max_total_tokens) |tot| {
+            if (b.max_input_tokens) |in_max| {
+                if (tot < in_max) {
+                    return d.fail(
+                        "line {d}: budget.max_total_tokens ({d}) must be >= max_input_tokens ({d})",
+                        .{ source.line, tot, in_max },
+                    );
+                }
+            }
+            if (b.max_output_tokens) |out_max| {
+                if (tot < out_max) {
+                    return d.fail(
+                        "line {d}: budget.max_total_tokens ({d}) must be >= max_output_tokens ({d})",
+                        .{ source.line, tot, out_max },
+                    );
+                }
+            }
+        }
+        return b;
+    }
+
+    fn positiveBudgetInt(d: Decoder, source: *const yaml.Node, what: []const u8) Error!u64 {
+        if (source.value != .integer or source.value.integer <= 0) {
+            return d.fail("line {d}: {s} must be a positive integer", .{ source.line, what });
+        }
+        return @intCast(source.value.integer);
+    }
 };
 
 fn isValidInputName(name: []const u8) bool {
@@ -1024,4 +1100,91 @@ test "parses declared outputs and cache policy and checks output node cross-refe
     , &diag);
     try testing.expectError(error.InvalidWorkflow, validateOutputCrossRefs(a, bad_wf, &diag));
     try testing.expect(std.mem.indexOf(u8, diag, "references unknown node \"ghost_node\"") != null);
+}
+
+test "parses workflow budget and rejects empty, non-positive, unknown, and impossible token limits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: []const u8 = "";
+
+    const wf = try parse(a,
+        \\name: budgeted
+        \\budget:
+        \\  max_input_tokens: 400
+        \\  max_output_tokens: 200
+        \\  max_total_tokens: 600
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag);
+    try testing.expect(wf.budget != null);
+    try testing.expectEqual(@as(u64, 400), wf.budget.?.max_input_tokens.?);
+    try testing.expectEqual(@as(u64, 200), wf.budget.?.max_output_tokens.?);
+    try testing.expectEqual(@as(u64, 600), wf.budget.?.max_total_tokens.?);
+
+    const partial = try parse(a,
+        \\name: partial-budget
+        \\budget:
+        \\  max_total_tokens: 1000
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag);
+    const json_str = try std.json.Stringify.valueAlloc(a, partial.budget.?, .{});
+    try testing.expectEqualStrings("{\"max_total_tokens\":1000}", json_str);
+
+    // Empty budget mapping
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: empty-budget
+        \\budget: {}
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "budget must specify at least one") != null);
+
+    // Null budget value
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: null-budget
+        \\budget:
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "budget must specify at least one") != null);
+
+    // Non-positive budget limit
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: zero-budget
+        \\budget:
+        \\  max_total_tokens: 0
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "budget.max_total_tokens must be a positive integer") != null);
+
+    // Impossible total < max_input_tokens
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: impossible-budget
+        \\budget:
+        \\  max_input_tokens: 500
+        \\  max_total_tokens: 300
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "budget.max_total_tokens (300) must be >= max_input_tokens (500)") != null);
+
+    // Unknown field in budget
+    try testing.expectError(error.InvalidWorkflow, parse(a,
+        \\name: unknown-budget-field
+        \\budget:
+        \\  max_cost_usd: 1
+        \\nodes:
+        \\  - id: a
+        \\    type: llm
+    , &diag));
+    try testing.expect(std.mem.indexOf(u8, diag, "unknown field \"max_cost_usd\" in budget") != null);
 }

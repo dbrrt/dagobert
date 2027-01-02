@@ -115,6 +115,7 @@ export class Dagobert {
         }
         return {
           name: payload.name,
+          budget: payload.budget ?? null,
           inputs: payload.inputs ?? [],
           outputs: payload.outputs ?? [],
           nodes: payload.nodes,
@@ -246,10 +247,27 @@ export class Dagobert {
     const inFlightTransports = new Map();
     const retryTimers = new Set();
     let aborted = false;
+    let budgetExceededEmitted = false;
 
     const clearRetryTimers = () => {
       for (const t of retryTimers) clearTimeout(t);
       retryTimers.clear();
+    };
+
+    const cancelInFlightIds = (cancelIds) => {
+      if (!cancelIds || cancelIds.length === 0) return;
+      for (const reqId of cancelIds) {
+        const transport = inFlightTransports.get(reqId);
+        inFlightTransports.delete(reqId);
+        if (transport) transport.cancel(reqId);
+      }
+    };
+
+    const maybeEmitBudgetExceeded = (reason) => {
+      if (!reason || budgetExceededEmitted) return;
+      budgetExceededEmitted = true;
+      clearRetryTimers();
+      if (emit) emit({ type: "budget_exceeded", reason });
     };
 
     try {
@@ -300,6 +318,7 @@ export class Dagobert {
             conditionSkipped: report.condition_skipped ?? 0,
             cached: report.cached ?? 0,
             canceled: report.canceled,
+            budgetExceeded: report.budget_exceeded ?? null,
             totalInputTokens: report.total_input_tokens,
             totalOutputTokens: report.total_output_tokens,
             outputs: report.outputs ?? {},
@@ -330,11 +349,7 @@ export class Dagobert {
           const ok = this.#exports.dagobert_session_cancel(handle);
           const cancelRes = this.#readOutputJson();
           if (ok && cancelRes?.cancel_ids) {
-            for (const reqId of cancelRes.cancel_ids) {
-              const transport = inFlightTransports.get(reqId);
-              inFlightTransports.delete(reqId);
-              if (transport) transport.cancel(reqId);
-            }
+            cancelInFlightIds(cancelRes.cancel_ids);
           }
           finishRun();
         };
@@ -446,6 +461,10 @@ export class Dagobert {
             }
           }
 
+          if (step.budget_exceeded) {
+            maybeEmitBudgetExceeded(step.budget_exceeded);
+          }
+
           for (const submitMsg of step.dispatch) {
             if (!pool) {
               handleWorkerResult({
@@ -526,6 +545,9 @@ export class Dagobert {
             reject(new DagobertError(completed?.error ?? "Failed to apply worker result"));
             return;
           }
+          if (completed.cancel_ids?.length > 0) {
+            cancelInFlightIds(completed.cancel_ids);
+          }
           if (completed.skipped_nodes?.length > 0 && emit) {
             for (const sk of completed.skipped_nodes) {
               emit({
@@ -548,6 +570,9 @@ export class Dagobert {
               execution: "worker",
               result: res,
             });
+          }
+          if (completed.budget_exceeded) {
+            maybeEmitBudgetExceeded(completed.budget_exceeded);
           }
           if (completed.result?.status === "succeeded") {
             emitCheckpoint();

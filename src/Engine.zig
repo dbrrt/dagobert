@@ -135,8 +135,16 @@ pub fn runOptions(
     // allocates in its own `task_arena`, which is copied into `arena` and freed
     // here upon completion.
     var scheduler = try Scheduler.initWithInputs(arena, wf, graph, e.concurrency, workflow_inputs);
+    var budget_logged = false;
     if (options.resume_from.len > 0) {
         try scheduler.resumeFrom(arena, options.resume_from, diag);
+        if (scheduler.budget_exceeded) |reason| {
+            budget_logged = true;
+            e.logger.log(io, .WARN, "workflow budget exceeded", .{
+                .workflow = wf.name,
+                .reason = reason,
+            });
+        }
     }
 
     const run_start: Io.Timestamp = .now(io, .awake);
@@ -234,7 +242,7 @@ pub fn runOptions(
                 },
             }
         }
-        if (scheduler.running == 0 and (scheduler.canceled or scheduler.pending_retries == 0)) break;
+        if (scheduler.running == 0 and (scheduler.canceled or scheduler.budget_exceeded != null or scheduler.pending_retries == 0)) break;
 
         var ev = (if (scheduler.canceled) events.getOneUncancelable(io) else events.getOne(io)) catch |err| switch (err) {
             error.Closed => unreachable,
@@ -271,12 +279,23 @@ pub fn runOptions(
                 defer completion.task_arena.deinit();
                 const owned = try cloneOutcome(arena, completion.outcome);
                 const node = wf.nodes[completion.index];
-                switch (try scheduler.completeOutcome(arena, completion.index, owned)) {
+                const step_completion = try scheduler.completeOutcome(arena, completion.index, owned);
+                if (!budget_logged) {
+                    if (scheduler.budget_exceeded) |reason| {
+                        budget_logged = true;
+                        e.logger.log(io, .WARN, "workflow budget exceeded", .{
+                            .workflow = wf.name,
+                            .reason = reason,
+                        });
+                        tasks.cancel(io);
+                    }
+                }
+                switch (step_completion) {
                     .finished => |res| {
                         if (options.trace) |tr| {
                             const status_str = if (res.status == .succeeded)
                                 "succeeded"
-                            else if (scheduler.canceled and std.mem.eql(u8, res.@"error", "canceled"))
+                            else if ((scheduler.canceled or scheduler.budget_exceeded != null) and std.mem.eql(u8, res.@"error", "canceled"))
                                 "canceled"
                             else
                                 "failed";
@@ -419,6 +438,8 @@ pub fn runOptions(
             if (st == .skipped and scheduler.skip_kind[idx] != .condition) {
                 const reason = if (scheduler.skip_kind[idx] == .dependency)
                     "upstream dependency failed"
+                else if (scheduler.budget_exceeded) |b|
+                    b
                 else
                     "canceled";
                 try tr.recordSkip(arena, idx, wf.nodes[idx].id, wf.nodes[idx].type, end_us, reason);
@@ -1521,4 +1542,86 @@ test "chains mock embed, rank, switch, template, and declared outputs under TSan
     try testing.expectEqualStrings("doc_wasm", rep.outputs[0].value);
     try testing.expectEqualStrings("Browser WASM zero-hop DAGs", rep.outputs[1].value);
     try testing.expect(std.mem.startsWith(u8, rep.outputs[2].value, "Detailed: "));
+}
+
+test "Engine enforces workflow token budget mid-run, exempts cache hits, and records trace" {
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const MockLlm = struct {
+        fn exec(_: *@This(), exec_arena: Allocator, _: Io, req: Executor.Request) Executor.ExecuteError!Executor.Outcome {
+            const tokens_val = req.with.get("tokens") orelse return .{ .output = "ok" };
+            const n: u64 = @intCast(tokens_val.integer);
+            return .{
+                .output = try std.fmt.allocPrint(exec_arena, "out-{s}", .{req.node_id}),
+                .usage = .{
+                    .model = "mock-gpt",
+                    .input_tokens = n,
+                    .output_tokens = n,
+                },
+            };
+        }
+    };
+
+    var mock: MockLlm = .{};
+    var execs = try std.StaticStringMap(Executor).init(
+        [_]struct { []const u8, Executor }{
+            .{ "mock_llm", Fake(MockLlm, MockLlm.exec).executor(&mock) },
+        },
+        testing.allocator,
+    );
+    defer execs.deinit(testing.allocator);
+
+    var logger: Logger = .discard;
+    const engine: Engine = .{ .executors = execs, .concurrency = 2, .logger = &logger };
+    var diag: []const u8 = "";
+
+    const wf = try workflow.parse(a,
+        \\name: budget-guardrail
+        \\budget:
+        \\  max_total_tokens: 100
+        \\nodes:
+        \\  - id: step1
+        \\    type: mock_llm
+        \\    cache: true
+        \\    with:
+        \\      tokens: 60
+        \\  - id: step2
+        \\    type: mock_llm
+        \\    depends_on: [step1]
+        \\    with:
+        \\      tokens: 30
+    , &diag);
+
+    var cache_store: Cache = .init(testing.allocator);
+    defer cache_store.deinit();
+
+    // First run: step1 spends 120 tokens (> 100), tripping budget before step2 starts.
+    var trace1: Trace = .empty;
+    const rep1 = try engine.runOptions(a, io, wf, .{
+        .cache = &cache_store,
+        .trace = &trace1,
+    }, &diag);
+    try testing.expect(!rep1.succeeded());
+    try testing.expect(rep1.budget_exceeded != null);
+    try testing.expect(std.mem.indexOf(u8, rep1.budget_exceeded.?, "max_total_tokens budget exceeded (120 > 100)") != null);
+    try testing.expectEqual(@as(usize, 0), rep1.failed);
+    try testing.expectEqual(@as(usize, 1), rep1.skipped);
+    try testing.expectEqual(Scheduler.Status.succeeded, rep1.results[0].status);
+    try testing.expectEqual(Scheduler.Status.skipped, rep1.results[1].status);
+
+    const trace_json = try trace1.toJson(a);
+    try testing.expect(std.mem.indexOf(u8, trace_json, "\"status\":\"budget_exceeded\"") != null);
+    try testing.expect(std.mem.indexOf(u8, trace_json, "\"budget_exceeded\":\"max_total_tokens budget exceeded (120 > 100)\"") != null);
+
+    // Second run with warm cache: step1 is a cache hit (0 newly billed tokens), so step2 (60 total tokens <= 100) runs and succeeds!
+    const rep2 = try engine.runOptions(a, io, wf, .{ .cache = &cache_store }, &diag);
+    try testing.expect(rep2.succeeded());
+    try testing.expect(rep2.budget_exceeded == null);
+    try testing.expectEqual(@as(usize, 1), rep2.cached);
+    try testing.expectEqual(@as(u64, 30), rep2.total_input_tokens);
+    try testing.expectEqual(@as(u64, 30), rep2.total_output_tokens);
+    try testing.expectEqual(Scheduler.Status.succeeded, rep2.results[1].status);
 }
